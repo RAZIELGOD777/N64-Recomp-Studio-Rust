@@ -1,0 +1,125 @@
+
+cmake_minimum_required(VERSION 3.20)
+project(__TARGET__ LANGUAGES C CXX)
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+
+include(FetchContent)
+if(WIN32)
+  FetchContent_Declare(SDL2 URL https://github.com/libsdl-org/SDL/releases/download/release-2.30.3/SDL2-devel-2.30.3-VC.zip)
+  FetchContent_MakeAvailable(SDL2)
+endif()
+
+if(UNIX AND NOT APPLE)
+  # newer libstdc++ no longer pulls in <cstdint> for RmlUi's robin_hood.h
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -include cstdint")
+  # system SDL2 for every library below (RT64, recompui, recompinput)
+  find_package(SDL2 REQUIRED)
+  include_directories(${SDL2_INCLUDE_DIRS})
+  # RT64 takes an SDL window on Linux; recompui must agree on that window type
+  add_compile_definitions(PLUME_SDL_VULKAN_ENABLED RT64_SDL_WINDOW_VULKAN)
+endif()
+
+set(RT64_STATIC TRUE)
+set(RT64_SDL_WINDOW_VULKAN TRUE)
+add_compile_definitions(HLSL_CPU NOMINMAX __PRFCHWINTRIN_H)
+
+# Shader compiler settings. RT64 sets these only inside its own folder, but
+# RecompFrontend's UI shaders need them too (without them its shader rule
+# has no compiler and produces empty files).
+if(WIN32)
+  set(DXC "__RT64__/src/contrib/dxc/bin/x64/dxc.exe")
+elseif(UNIX AND NOT APPLE)
+  set(DXC "LD_LIBRARY_PATH=__RT64__/src/contrib/dxc/lib/x64" "__RT64__/src/contrib/dxc/bin/x64/dxc-linux")
+endif()
+set(DXC_COMMON_OPTS "-I__RT64__/src")
+set(DXC_DXIL_OPTS "-Wno-ignored-attributes")
+set(DXC_SPV_OPTS "-spirv" "-fspv-target-env=vulkan1.0" "-fvk-use-dx-layout")
+set(DXC_PS_OPTS "${DXC_COMMON_OPTS}" "-E" "PSMain" "-T ps_6_0")
+set(DXC_VS_OPTS "${DXC_COMMON_OPTS}" "-E" "VSMain" "-T vs_6_0" "-fvk-invert-y")
+
+if(NOT EXISTS "__RT64__/CMakeLists.txt")
+  message(FATAL_ERROR "RT64 is missing. Run CREATE RUNTIME BASE again; the studio clones RT64 too.")
+endif()
+add_subdirectory("__RT64__" "${CMAKE_BINARY_DIR}/rt64")
+add_subdirectory("__N64RT__" "${CMAKE_BINARY_DIR}/n64runtime")
+set(RECOMP_FRONTEND_N64MODERNRUNTIME_PATH "__N64RT__" CACHE PATH "" FORCE)
+set(RECOMP_FRONTEND_RT64_PATH "__RT64__" CACHE PATH "" FORCE)
+add_subdirectory("__FRONTEND__" "${CMAKE_BINARY_DIR}/frontend")
+
+file(GLOB RECOMP_C "${CMAKE_SOURCE_DIR}/__GEN__/*.c")
+file(GLOB RECOMP_CPP "${CMAKE_SOURCE_DIR}/__GEN__/*.cpp")
+# Rust builds (config/rust.on): the game code comes from the Rust crate in
+# the project's rust folder instead of the funcs_*.c files
+if(N64RS_RUST_LIB)
+  list(FILTER RECOMP_C EXCLUDE REGEX "/funcs_[0-9]+[.]c$")
+endif()
+# C++ builds (config/cpp.on): the game code comes from the translated C++17
+# files in the project's cpp folder instead of the funcs_*.c files
+if(N64RS_CPP_DIR)
+  list(FILTER RECOMP_C EXCLUDE REGEX "/funcs_[0-9]+[.]c$")
+  file(GLOB N64RS_CPP_FUNCS "${N64RS_CPP_DIR}/funcs_*.cpp")
+  list(APPEND RECOMP_CPP ${N64RS_CPP_FUNCS})
+endif()
+add_library(RecompiledFuncs STATIC ${RECOMP_C} ${RECOMP_CPP})
+if(N64RS_RUST_LIB)
+  if(WIN32)
+    target_link_libraries(RecompiledFuncs PUBLIC "${N64RS_RUST_LIB}" kernel32 advapi32 ntdll userenv ws2_32 dbghelp bcrypt synchronization)
+  endif()
+endif()
+target_include_directories(RecompiledFuncs PRIVATE
+  "${CMAKE_SOURCE_DIR}/__GEN__"
+  "__N64RT__/N64Recomp/include"
+  "__N64RT__/ultramodern/include"
+  "__N64RT__/librecomp/include")
+# Same flags the official recomp projects use (clang / clang-cl)
+target_compile_options(RecompiledFuncs PRIVATE -march=nehalem -fno-strict-aliasing -fms-extensions -Wno-everything)
+# TRACE_ENTRY() for diagnostic builds (config/trace.on)
+if(EXISTS "__N64RT__/librecomp/include/trace.h" OR EXISTS "${CMAKE_SOURCE_DIR}/__GEN__/trace.h")
+  if(MSVC)
+    target_compile_options(RecompiledFuncs PRIVATE /FItrace.h)
+  else()
+    target_compile_options(RecompiledFuncs PRIVATE -include trace.h)
+  endif()
+endif()
+
+add_executable(__TARGET__ src/universal_host.cpp)
+target_include_directories(__TARGET__ PRIVATE
+  "${CMAKE_SOURCE_DIR}/__GEN__"
+  "__N64RT__/N64Recomp/include"
+  "__N64RT__/ultramodern/include"
+  "__N64RT__/librecomp/include"
+  "__FRONTEND__/recompui/include"
+  "__FRONTEND__/recompui/src"
+  "${sdl2_SOURCE_DIR}/include")
+target_link_directories(__TARGET__ PRIVATE "${sdl2_SOURCE_DIR}/lib/x64")
+target_compile_options(__TARGET__ PRIVATE -march=nehalem -fno-strict-aliasing -fms-extensions)
+if(MSVC)
+  # identical-code folding would merge recompiled functions that share bodies
+  target_link_options(__TARGET__ PRIVATE /OPT:NOICF)
+  # a normal Windows app: no console window next to the game
+  target_link_options(__TARGET__ PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)
+  # symbol map next to the exe: turns crash addresses in play.log into function names
+  target_link_options(__TARGET__ PRIVATE "/MAP:$<TARGET_FILE_DIR:__TARGET__>/__TARGET__.map" /DEBUG)
+endif()
+if(WIN32)
+  target_link_libraries(__TARGET__ PRIVATE RecompiledFuncs librecomp ultramodern recompui recompinput rt64 SDL2 Winmm.lib)
+else()
+  # Linux: system SDL2; keep symbols so crash reports name game functions
+  find_package(SDL2 REQUIRED)
+  target_include_directories(__TARGET__ PRIVATE ${SDL2_INCLUDE_DIRS})
+  target_link_options(__TARGET__ PRIVATE -rdynamic "-Wl,-Map=$<TARGET_FILE_DIR:__TARGET__>/__TARGET__.map")
+  # the libraries call into each other (ultramodern -> game code, recompinput -> recompui):
+  # GNU ld needs them in one group to resolve that, as the Windows linker does on its own
+  target_link_libraries(__TARGET__ PRIVATE -Wl,--start-group RecompiledFuncs ${N64RS_RUST_LIB} librecomp ultramodern recompui recompinput rt64 -Wl,--end-group ${SDL2_LIBRARIES} pthread dl)
+  # Rust builds (config/rust.on): the crate is a static library inside the group; it needs Rust's std libraries
+  if(N64RS_RUST_LIB)
+    target_link_libraries(__TARGET__ PRIVATE gcc_s util rt m c)
+  endif()
+endif()
+if(WIN32)
+  add_custom_command(TARGET __TARGET__ POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${sdl2_SOURCE_DIR}/lib/x64/SDL2.dll" $<TARGET_FILE_DIR:__TARGET__>)
+endif()

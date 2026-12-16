@@ -1,0 +1,1495 @@
+
+#include <cstdint>
+// N64RS: the EEPROM chip osEepromProbe reports (1 = 4 Kbit, 2 = 16 Kbit): the one the game's code checks for
+extern "C" { int n64rs_eeprom_kind = __EEPKIND__; }
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+#include <fstream>
+#include <sstream>
+#include <thread>
+#include <chrono>
+#include <exception>
+#include <cstring>
+#include <cctype>
+#include <cmath>
+#include <algorithm>
+#include <array>
+#include <mutex>
+#include <atomic>
+#ifdef __linux__
+#include <unistd.h>
+#endif
+// N64 Recomp Studio: draw distance (drawdistance= in n64rs_graphics.ini, set with F1);
+// re-read once a second so the F1 window applies at once
+extern "C" float n64rs_far_scale() {
+    static const float kScale[] = { 1.0f, 1.5f, 2.0f, 3.0f, 4.0f };
+    static std::atomic<float> cur{ 1.0f };
+    static std::atomic<int64_t> last{ -1 };
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (last.load() < 0 || now - last.load() > 1000) {
+        last = now;
+        std::ifstream f("n64rs_graphics.ini");
+        std::string line;
+        int v = 0;
+        while (std::getline(f, line)) if (line.rfind("drawdistance=", 0) == 0) v = std::atoi(line.c_str() + 13);
+        cur = kScale[std::clamp(v, 0, 4)];
+    }
+    return cur.load();
+}
+// N64 Recomp Studio: the game jumped back to its entry point (a soft reset)
+extern "C" void n64rs_soft_reset() {
+    std::fprintf(stderr, "[N64RS] the game reset itself (jumped to its entry point): restarting it\n");
+    std::fflush(stderr);
+    std::this_thread::sleep_for(std::chrono::milliseconds(400)); // let the saving thread write out
+#ifdef __linux__
+    static char exe[4096];
+    const ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+    if (n > 0) {
+        exe[n] = 0;
+        std::vector<std::string> args;
+        std::ifstream cl("/proc/self/cmdline", std::ios::binary);
+        std::string a;
+        while (std::getline(cl, a, '\0')) args.push_back(a);
+        std::vector<char*> argv;
+        for (auto& x : args) argv.push_back(x.data());
+        if (argv.empty()) argv.push_back(exe);
+        argv.push_back(nullptr);
+        execv(exe, argv.data());
+    }
+#endif
+    std::_Exit(0);
+}
+
+#define XXH_INLINE_ALL
+#include "xxHash/xxhash.h"
+
+#define SDL_MAIN_HANDLED
+#include <SDL.h>
+#include <SDL_syswm.h>
+#ifndef _WIN32
+// SDL_syswm.h brings in X11, whose macros collide with runtime names (input::Device::None)
+#undef None
+#undef Status
+#undef Bool
+#undef Always
+#undef Success
+#endif
+
+#include "recomp.h"
+#include "funcs.h"
+#include "librecomp/game.hpp"
+#include "librecomp/rsp.hpp"
+#include "recompui/renderer.h"
+#include "recompui/config.h"
+#include "recompui/program_config.h"
+#include "librecomp/overlays.hpp"
+
+// Section table written by N64Recomp: every code section (boot code and
+// overlays) with its ROM/RAM address, so the runtime can resolve calls into
+// whichever overlay is loaded.
+#if __has_include("rsp_ucodes.inl")
+#include "rsp_ucodes.inl"
+#define STUDIO_HAS_RSP 1
+#endif
+// N64RS: sound/other RSP microcode runs in the RSP interpreter unless the
+// project asks for the recompiled versions (config\rsp_recompiled.on)
+#if __has_include("studio_rsp_mode.h")
+#include "studio_rsp_mode.h"
+#else
+#define STUDIO_RSP_RECOMPILED 1
+#endif
+
+#if __has_include("recomp_overlays.inl")
+#include "recomp_overlays.inl"
+#define STUDIO_HAS_SECTION_TABLE 1
+#endif
+
+static SDL_Window* g_window = nullptr;
+// RecompFrontend's UI looks these two up by name.
+SDL_Window* window = nullptr;
+std::vector<recomp::GameEntry> supported_games;
+
+// Every ROM -> RAM copy the game makes, with back-to-back chunks joined into
+// one load, is kept in n64rs_loads.txt next to the exe. FIND OVERLAYS reads it
+// to pick up code modules that static analysis missed.
+static void n64rs_record_load(uint32_t rom, uint32_t ram, uint32_t size, uint32_t tlb = 0) {
+    // cheap: streamed sound and data come in small pieces all the time, so
+    // only loads of 4 KB or more are kept, at most 256 of them, and the file
+    // is rewritten at most once every 2 seconds
+    static std::mutex m;
+    static std::vector<std::array<uint32_t, 4>> loads; // rom, ram, size, tlb
+    static std::array<uint32_t, 3> run{0, 0, 0};
+    static bool dirty = false;
+    static Uint32 last_write = 0;
+    static size_t last_count = 0;
+    if (size == 0) return;
+    std::lock_guard<std::mutex> lock(m);
+    // loads seen in earlier runs (other levels) stay in the file
+    static bool read_old = false;
+    if (!read_old) {
+        read_old = true;
+        char* base = SDL_GetBasePath();
+        std::string path = std::string(base ? base : "") + "n64rs_loads.txt";
+        if (base) SDL_free(base);
+        if (FILE* f = std::fopen(path.c_str(), "r")) {
+            char line[128];
+            while (std::fgets(line, sizeof line, f) && loads.size() < 256) {
+                unsigned r = 0, a = 0, z = 0;
+                char t[8] = {0};
+                const int n = std::sscanf(line, "0x%X 0x%X 0x%X %7s", &r, &a, &z, t);
+                if (n >= 3 && z) loads.push_back({r, a, z, (uint32_t)(n == 4 && std::strcmp(t, "tlb") == 0)});
+            }
+            std::fclose(f);
+        }
+        last_count = loads.size();
+    }
+    if (tlb == 2) {
+        // code the game called into that had no function (a small module): kept whatever its size
+        bool have = false;
+        for (auto& l : loads) if (!l[3] && l[0] == rom && l[1] == ram) { have = true; if (size > l[2]) { l[2] = size; dirty = true; } }
+        if (!have && loads.size() < 256) { loads.push_back({rom, ram, size, 0}); dirty = true; }
+        tlb = 0;
+        run = {0, 0, 0};
+        // the game is about to crash: write now
+        if (dirty) last_count = (size_t)-1;
+    } else if (tlb) {
+        // code the game reaches through a TLB mapping: kept whatever its size
+        bool have = false;
+        for (auto& l : loads) if (l[3] && l[0] == rom && l[1] == ram) have = true;
+        if (!have && loads.size() < 256) { loads.push_back({rom, ram, size, 1}); dirty = true; }
+    } else {
+    if (run[2] != 0 && rom == run[0] + run[2] && ram == run[1] + run[2]) run[2] += size;
+    else run = {rom, ram, size};
+#ifdef STUDIO_HAS_SECTION_TABLE
+    // a small copy onto a recompiled module's address from other ROM (Snowboard Kids 2:
+    // 0x180 bytes of code from ROM 0x9FDF0 to 0x800AFF30, where another module also sits):
+    // other code at that address, kept whatever its size
+    if (size >= 0x40 && size < 0x1000) {
+        const uint32_t va = 0x80000000u | (ram & 0x1FFFFFFFu);
+        bool clash = false;
+        for (size_t i = 1; i < ARRLEN(section_table) && !clash; i++) {
+            const SectionTableEntry& s = section_table[i];
+            if (s.size < 4 || s.num_funcs == 0 || s.ram_addr < 0x80000000u) continue;
+            if (va < s.ram_addr + s.size && s.ram_addr < va + size && !(rom >= s.rom_addr && rom < s.rom_addr + s.size)) clash = true;
+        }
+        if (clash) {
+            bool have = false;
+            for (auto& l : loads) if (!l[3] && l[0] == rom && l[1] == ram) have = true;
+            if (!have && loads.size() < 256) { loads.push_back({rom, ram, size, 0}); dirty = true; }
+        }
+    }
+#endif
+    }
+    if (!tlb && run[2] >= 0x1000) {
+        bool found = false;
+        for (auto& l : loads) {
+            if (!l[3] && l[0] == run[0] && l[1] == run[1]) {
+                found = true;
+                if (run[2] > l[2]) { l[2] = run[2]; dirty = true; }
+                break;
+            }
+        }
+        if (!found && loads.size() < 256) { loads.push_back({run[0], run[1], run[2], 0}); dirty = true; }
+    }
+    const Uint32 now = SDL_GetTicks();
+    // a new load is written at once (the game may crash right after it, as it
+    // does when it calls into code that was never recompiled)
+    const bool fresh = dirty && loads.size() != last_count;
+    if (!dirty || (!fresh && now - last_write < 2000)) return;
+    last_count = loads.size();
+    dirty = false;
+    last_write = now;
+    std::vector<std::array<uint32_t, 4>> copy = loads;
+    auto write_loads = [copy]() {
+        char* base = SDL_GetBasePath();
+        std::string path = std::string(base ? base : "") + "n64rs_loads.txt";
+        if (base) SDL_free(base);
+        if (FILE* f = std::fopen(path.c_str(), "w")) {
+            std::fprintf(f, "# rom ram size (ROM -> RAM copies seen while playing)\n");
+            for (const auto& l : copy) std::fprintf(f, l[3] ? "0x%08X 0x%08X 0x%X tlb\n" : "0x%08X 0x%08X 0x%X\n", l[0], l[1], l[2]);
+            std::fclose(f);
+        }
+    };
+    if (fresh) write_loads();
+    else std::thread(write_loads).detach();
+}
+
+// Called by the runtime after every ROM -> RAM DMA. When a DMA brings in the
+// end of a code section (an overlay may arrive in several chunks), that
+// section's functions are registered at the RAM address it was copied to.
+static bool studio_ram_check_once(bool settle, bool save);
+extern "C" void n64rs_unload_section_at(uint32_t rom, int32_t ram_addr, int (*still_there)(uint32_t vram, uint32_t rom_addr, uint32_t size));
+static int studio_func_still_there(uint32_t vram, uint32_t rom_addr, uint32_t size);
+static std::mutex n64rs_recent_dma_mutex;
+static std::array<std::array<uint32_t, 3>, 1024> n64rs_recent_dma{}; // rom, physical ram, size
+static uint32_t n64rs_recent_dma_next = 0;
+// A call to a TLB-mapped address with no code there: find the ROM copy that
+// filled the physical memory behind it and remember it (n64rs_loads.txt, "tlb")
+// so FIND OVERLAYS can recompile that code at its mapped address.
+extern "C" int n64rs_cart_read32(uint32_t dev_addr, uint32_t* out);
+extern "C" uint8_t* n64rs_rdram_base();
+static bool n64rs_note_tlb_code(uint32_t vaddr, uint32_t paddr) {
+    std::array<uint32_t, 3> hit{0, 0, 0};
+    {
+        std::lock_guard<std::mutex> lk(n64rs_recent_dma_mutex);
+        for (uint32_t k = 0; k < 1024 && k < n64rs_recent_dma_next; k++) {
+            const auto& d = n64rs_recent_dma[(n64rs_recent_dma_next - 1 - k) % 1024];
+            if (d[2] && paddr >= d[1] && paddr < d[1] + d[2]) { hit = d; break; }
+        }
+    }
+    // the boot program (ROM 0x1000, put at 0x400 before the game starts, so no copy seen
+    // here): Acclaim's engine maps it again at 0x00100400 (NFL Quarterback Club 99, Shadow Man)
+    if (!hit[2] && paddr >= 0x400 && paddr < 0x100400) hit = {0x1000u, 0x400u, 0x100000u};
+    if (!hit[2]) {
+        std::fprintf(stderr, "[N64RS] TLB code at 0x%08X (physical 0x%08X) did not come from a ROM copy seen here\n", vaddr, paddr);
+        return false;
+    }
+    const uint32_t vstart = vaddr - (paddr - hit[1]);
+    // code a plain ROM segment can describe: a word-aligned copy whose words
+    // are what memory holds. Iguana's engine packs its code pages at odd ROM
+    // offsets and unpacks them (NFL Quarterback Club 99: 0xB9D92E): that is
+    // code built in RAM, snapshotted where it is mapped like any other
+    {
+        bool raw = (hit[0] & 3) == 0 && ((paddr - hit[1]) & 3) == 0;
+        if (raw) {
+            uint8_t* base = n64rs_rdram_base();
+            const uint32_t off = (paddr - hit[1]) & ~3u;
+            for (uint32_t k = 0; raw && base && k < 16 && off + 4 * k + 4 <= hit[2]; k++) {
+                uint32_t rw = 0;
+                if (n64rs_cart_read32(0x10000000u + hit[0] + off + 4 * k, &rw) != 0) break;
+                if (*(uint32_t*)(base + ((hit[1] + off + 4 * k) & 0x7FFFFFu)) != rw) raw = false;
+            }
+        }
+        if (!raw) {
+            std::fprintf(stderr, "[N64RS] TLB code at 0x%08X was unpacked from ROM 0x%06X (not a plain copy): treated as code built in RAM\n", vaddr, hit[0]);
+            return false;
+        }
+    }
+    std::fprintf(stderr, "[N64RS] TLB code at 0x%08X comes from ROM 0x%06X (copied to 0x%08X, mapped at 0x%08X, 0x%X bytes): run AUTO-FIX\n", vaddr, hit[0], hit[1] | 0x80000000u, vstart, hit[2]);
+    n64rs_record_load(hit[0], vstart, hit[2], 1);
+    return true;
+}
+// A call into RDRAM with no function there: the ROM copy that put code there is
+// remembered (n64rs_loads.txt) even when it was too small to be kept on its own
+static void n64rs_note_code_load(uint32_t vaddr) {
+    const uint32_t pa = vaddr & 0x1FFFFFFFu;
+    std::array<uint32_t, 3> hit{0, 0, 0};
+    {
+        std::lock_guard<std::mutex> lk(n64rs_recent_dma_mutex);
+        for (uint32_t k = 0; k < 1024 && k < n64rs_recent_dma_next; k++) {
+            const auto& d = n64rs_recent_dma[(n64rs_recent_dma_next - 1 - k) % 1024];
+            if (d[2] && pa >= d[1] && pa < d[1] + d[2]) { hit = d; break; }
+        }
+        // a module DMAed in chunks: take in the pieces right before and after it
+        if (hit[2]) for (bool grew = true; grew;) {
+            grew = false;
+            for (uint32_t k = 0; k < 1024 && k < n64rs_recent_dma_next; k++) {
+                const auto& d = n64rs_recent_dma[k];
+                if (!d[2]) continue;
+                if (d[0] + d[2] == hit[0] && d[1] + d[2] == hit[1]) { hit = {d[0], d[1], hit[2] + d[2]}; grew = true; }
+                else if (hit[0] + hit[2] == d[0] && hit[1] + hit[2] == d[1]) { hit[2] += d[2]; grew = true; }
+            }
+        }
+    }
+    if (!hit[2]) return;
+    std::fprintf(stderr, "[N64RS] code at 0x%08X comes from ROM 0x%06X (copied to 0x%08X, 0x%X bytes): run AUTO-FIX\n", vaddr, hit[0], hit[1] | 0x80000000u, hit[2]);
+    n64rs_record_load(hit[0], hit[1] | 0x80000000u, hit[2], 2);
+}
+extern "C" void n64rs_dma_loaded(uint32_t rom, int32_t ram, uint32_t size) {
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 1500) std::fprintf(stderr, "[N64RS] dma rom=0x%06X ram=0x%08X size=0x%X\n", rom, (uint32_t)ram, size);
+    n64rs_record_load(rom, (uint32_t)ram, size);
+    {
+        std::lock_guard<std::mutex> lk(n64rs_recent_dma_mutex);
+        n64rs_recent_dma[n64rs_recent_dma_next++ % 1024] = {rom, (uint32_t)ram & 0x1FFFFFFFu, size};
+    }
+    // a copy over a module recompiled from RAM: switch to the version that fits
+    studio_ram_check_once(false, false);
+#ifdef STUDIO_HAS_SECTION_TABLE
+    for (size_t i = 0; i < ARRLEN(section_table); i++) {
+        const SectionTableEntry& s = section_table[i];
+        if (s.size < 4 || s.num_funcs == 0) continue;
+        uint32_t last = s.rom_addr + s.size - 4;
+        // (or a copy of its start to its own address: Paper Mario reads the
+        // first 0x80 bytes of a 0x210-byte module and runs them. Only small
+        // modules: Dual Heroes reads the start of a 0xA9F0-byte overlay that
+        // shares its address with a 0x2B0-byte one, and loading the big one
+        // then put the wrong code at that address: the game stopped)
+        if ((last >= rom && last < rom + size) || (rom == s.rom_addr && size >= 0x40 && s.size <= 0x400)) {
+            int32_t sec_ram = ram + (int32_t)(s.rom_addr - rom);
+            // only a copy to the module's own load address loads it (the boot
+            // code's big first copy also covers module ROM, at the wrong place)
+            if (i == 0) continue;
+            // code that runs through the TLB (below 0x80000000) is copied to
+            // physical memory and reached at its own mapped address
+            if (s.ram_addr < 0x80000000u) sec_ram = (int32_t)s.ram_addr;
+            // (a relocatable section, one with relocations, runs wherever it is copied to: Majora's
+            // Mask's actor overlays go to its heap)
+            else if ((uint32_t)sec_ram != s.ram_addr && s.num_relocs == 0) continue;
+            load_overlays(s.rom_addr, sec_ram, s.size);
+            std::fprintf(stderr, "[N64RS] code module loaded: rom=0x%06X ram=0x%08X size=0x%X\n", s.rom_addr, (uint32_t)sec_ram, s.size);
+        }
+    }
+#else
+    (void)rom; (void)ram; (void)size;
+#endif
+}
+
+// Code the game builds in RAM itself (decompressed and relocated modules) is
+// never DMA'd from ROM. Each such module seen in a test run is recompiled
+// from a snapshot: { vram, size, section rom, FNV-1a of its code words }.
+// A call into one is matched against what RAM holds now and then registered;
+// an unknown one is saved next to the exe (n64rs_ram_code_*.bin) for FIND
+// OVERLAYS to pick up.
+static const uint32_t studio_ram_modules[][6] = { __RAMMODULES__ };
+extern "C" uint8_t* n64rs_rdram_base();
+static bool studio_ram_registered[sizeof(studio_ram_modules) / sizeof(studio_ram_modules[0])] = {};
+// Code the game changes after it starts running it (modules that relocate
+// themselves, code patched in place): the version recompiled from the first
+// snapshot is then wrong. Watch registered modules; when RAM no longer holds
+// them, switch to a recompiled variant that matches, or save a snapshot of the
+// new contents (n64rs_ram_code_<lo>_<vram>_v<hash>.bin) for FIND FUNCTIONS.
+extern "C" int n64rs_tlb_translate(uint32_t vaddr, uint32_t* paddr);
+// a word of game memory at a virtual address (KSEG0/1, or through the game's TLB
+// mapping: code a game unpacks in RAM and runs mapped, like Castlevania's)
+static bool studio_vword(uint8_t* base, uint32_t v, uint32_t* out) {
+    uint32_t pa = 0;
+    if (v >= 0x80000000u && v < 0xC0000000u) pa = v & 0x1FFFFFFFu;
+    else {
+        if (!n64rs_tlb_translate(v, &pa) || pa + 4 > 0x800000u) return false;
+        // what the game's own code reads there: its mapped view (MEM_W of the address)
+        *out = *(volatile uint32_t*)(base + 0x80000000ull + v);
+        return true;
+    }
+    if (pa + 4 > 0x800000u) return false;
+    *out = *(uint32_t*)(base + pa);
+    return true;
+}
+static uint32_t studio_ram_hash(uint8_t* base, uint32_t vram, uint32_t size) {
+    uint32_t h = 2166136261u;
+    for (uint32_t v = vram; v < vram + size; v += 4) { uint32_t w = 0; studio_vword(base, v, &w); h ^= w; h *= 16777619u; }
+    return h;
+}
+// is the code a recompiled function was made from still in RAM? (its first words, up to 16,
+// against the fingerprint of the snapshot it was recompiled from)
+// (rom, hash, words hashed: the recompiler leaves some functions' sizes 0)
+static const uint32_t studio_ram_func_fp[][3] = { __RAMFUNCFP__ };
+// (what a module loader changes is left out: a j/jal's target, the 16-bit immediate of a lui
+// and of the addiu/ori/load/store that take a %lo: Donkey Kong 64 relocates its overlays as
+// it loads them, and the relocated copy never matched the code it was recompiled from)
+static inline uint32_t studio_fp_mask(uint32_t w) {
+    const uint32_t op = w >> 26;
+    if (op == 2 || op == 3) return w & 0xFC000000u;
+    if (op == 0x08 || op == 0x09 || op == 0x0D || op == 0x0F || op >= 0x20) return w & 0xFFFF0000u;
+    return w;
+}
+static int studio_func_still_there(uint32_t vram, uint32_t rom_addr, uint32_t size) {
+    uint8_t* base = n64rs_rdram_base();
+    if (!base) return 0;
+    size_t lo = 0, hi = sizeof(studio_ram_func_fp) / sizeof(studio_ram_func_fp[0]);
+    while (lo < hi) { const size_t mid = (lo + hi) / 2; if (studio_ram_func_fp[mid][0] < rom_addr) lo = mid + 1; else hi = mid; }
+    if (lo >= sizeof(studio_ram_func_fp) / sizeof(studio_ram_func_fp[0]) || studio_ram_func_fp[lo][0] != rom_addr) return 0;
+    (void)size;
+    const uint32_t n = studio_ram_func_fp[lo][2];
+    uint32_t h = 2166136261u;
+    for (uint32_t k = 0; k < n; k++) { uint32_t w = 0; if (!studio_vword(base, vram + 4 * k, &w)) return 0; h ^= studio_fp_mask(w); h *= 16777619u; }
+    return n > 0 && h == studio_ram_func_fp[lo][1];
+}
+static int studio_func_fp_known(uint32_t rom_addr) {
+    size_t lo = 0, hi = sizeof(studio_ram_func_fp) / sizeof(studio_ram_func_fp[0]);
+    while (lo < hi) { const size_t mid = (lo + hi) / 2; if (studio_ram_func_fp[mid][0] < rom_addr) lo = mid + 1; else hi = mid; }
+    return lo < sizeof(studio_ram_func_fp) / sizeof(studio_ram_func_fp[0]) && studio_ram_func_fp[lo][0] == rom_addr && rom_addr != 0xFFFFFFFFu;
+}
+static void studio_save_ram_variant(uint8_t* base, uint32_t vram, uint32_t h) {
+    uint32_t lo = vram >= 0x80020000u ? vram - 0x20000u : 0x80000000u;
+    uint32_t hi = vram + 0x80000u <= 0x80800000u ? vram + 0x80000u : 0x80800000u;
+    if (vram < 0x80000000u || vram >= 0xC0000000u) {
+        // TLB-mapped: as far as the mapping goes
+        uint32_t w = 0;
+        lo = vram; hi = vram;
+        while (vram - lo < 0x20000u && studio_vword(base, lo - 4, &w)) lo -= 4;
+        while (hi - vram < 0x80000u && studio_vword(base, hi, &w)) hi += 4;
+    }
+    char name[80];
+    std::snprintf(name, sizeof(name), "n64rs_ram_code_%08X_%08X_v%08X.bin", lo, vram, h);
+    if (FILE* f = std::fopen(name, "wb")) {
+        for (uint32_t v = lo; v < hi; v += 4) {
+            uint32_t w = 0;
+            studio_vword(base, v, &w);
+            const uint8_t be[4] = { (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w };
+            std::fwrite(be, 1, 4, f);
+        }
+        std::fclose(f);
+        std::fprintf(stderr, "[N64RS] code at 0x%08X changed after it started running (relocated?): saved %s (run FIND FUNCTIONS, then rebuild)\n", vram, name);
+    }
+}
+static bool studio_ram_check_once(bool settle, bool save) {
+#ifdef STUDIO_HAS_SECTION_TABLE
+    static std::mutex mtx;
+    std::unique_lock<std::mutex> lk(mtx, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
+    static std::vector<uint32_t> saved;
+    const size_t count = sizeof(studio_ram_modules) / sizeof(studio_ram_modules[0]);
+    uint8_t* base = n64rs_rdram_base();
+    if (!base || count <= 1) return false;
+    bool any = false;
+    for (size_t i = 0; i < count; i++) {
+        const auto& m = studio_ram_modules[i];
+        if (!studio_ram_registered[i] || !m[1]) continue;
+        const uint32_t h = studio_ram_hash(base, m[0] + m[5], m[4]);
+        if (h == m[3]) continue;
+        bool switched = false;
+        for (size_t j = 0; j < count; j++) {
+            const auto& o = studio_ram_modules[j];
+            // another recompiled module where this one was (same place, or overlapping it)
+            if (j == i || !o[1] || o[0] >= m[0] + m[1] || m[0] >= o[0] + o[1] || studio_ram_hash(base, o[0] + o[5], o[4]) != o[3]) continue;
+            // the old version goes entirely (where the new one has no code, its stale functions would run)
+            n64rs_unload_section_at(m[2], (int32_t)m[0], studio_func_still_there);
+            load_overlays(o[2], (int32_t)o[0], o[1]);
+            studio_ram_registered[j] = true;
+            studio_ram_registered[i] = false;
+            std::fprintf(stderr, "[N64RS] RAM code module at 0x%08X changed: switched to its other recompiled version\n", m[0]);
+            switched = true;
+            any = true;
+            break;
+        }
+        if (switched || !save) continue;
+        uint32_t h2 = h;
+        if (settle) {
+            // wait until the change is complete (relocation takes a moment)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            h2 = studio_ram_hash(base, m[0] + m[5], m[4]);
+            if (h2 != h) continue;
+        }
+        if (std::find(saved.begin(), saved.end(), h2) != saved.end()) continue;
+        saved.push_back(h2);
+        if (saved.size() <= 16) studio_save_ram_variant(base, m[0], h2);
+    }
+    return any;
+#else
+    (void)settle; (void)save;
+    return false;
+#endif
+}
+// the game cleared the instruction cache (it loaded or patched code): a module that
+// changed switches at once to the recompiled version that fits, before the game calls
+// it (Paradigm's engine copies modules in with the CPU, relocates them, then runs them:
+// the 150 ms watcher below came too late, and the last module's code ran instead)
+extern "C" void (*n64rs_icache_hook)(uint32_t addr, uint32_t len);
+static void studio_on_icache(uint32_t, uint32_t) { studio_ram_check_once(false, true); }
+extern "C" void (*n64rs_dcache_all_hook)();
+static void studio_on_dcache_all() { studio_ram_check_once(false, false); }
+extern "C" int (*n64rs_func_fp_known)(uint32_t rom_addr);
+extern "C" int (*n64rs_func_still_there)(uint32_t vram, uint32_t rom_addr, uint32_t size);
+static void studio_watch_ram_modules() {
+    n64rs_func_fp_known = studio_func_fp_known;
+    n64rs_func_still_there = studio_func_still_there;
+    if (sizeof(studio_ram_modules) / sizeof(studio_ram_modules[0]) <= 1) return;
+    n64rs_icache_hook = studio_on_icache;
+    n64rs_dcache_all_hook = studio_on_dcache_all;
+    std::thread([]() {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            studio_ram_check_once(true, true);
+        }
+    }).detach();
+}
+extern "C" int n64rs_cart_read32(uint32_t dev_addr, uint32_t* out);
+extern "C" int n64rs_tlb_translate(uint32_t vaddr, uint32_t* paddr);
+extern "C" int n64rs_tlb_demand_paged(uint32_t vaddr);
+extern "C" int n64rs_tlb_code_miss(uint32_t vaddr);
+#ifdef STUDIO_HAS_SECTION_TABLE
+// does the module recompiled from this (snapshot) ROM place have a function starting at a?
+// (its sections can start past the module's start: Extreme-G's code begins 0x50 in)
+static bool studio_module_has_func(uint32_t rom, uint32_t size, uint32_t a) {
+    for (size_t i = 0; i < ARRLEN(section_table); i++) {
+        const SectionTableEntry& s = section_table[i];
+        if (s.rom_addr < rom || s.rom_addr >= rom + size || a < s.ram_addr || a >= s.ram_addr + s.size) continue;
+        for (size_t k = 0; k < s.num_funcs; k++) if (s.ram_addr + s.funcs[k].offset == a) {
+            // and its code is still what RAM holds there (not another module put over it)
+            const uint32_t fr = s.rom_addr + (uint32_t)s.funcs[k].offset;
+            return !studio_func_fp_known(fr) || studio_func_still_there(a, fr, (uint32_t)s.funcs[k].rom_size);
+        }
+    }
+    return false;
+}
+#endif
+extern "C" int n64rs_function_miss(int32_t addr) {
+    uint8_t* base = n64rs_rdram_base();
+    const uint32_t a = (uint32_t)addr;
+    if (!base) return 0;
+#ifdef STUDIO_HAS_SECTION_TABLE
+    // a section recompiled from ROM that the game put in memory some way no
+    // DMA hook saw (part of a bigger copy, its own PI code, a TLB mapping of
+    // memory loaded earlier): if memory there holds that ROM code, load it
+    {
+        static bool found_in_memory[ARRLEN(section_table)] = {};
+        for (size_t i = 1; i < ARRLEN(section_table); i++) {
+            const SectionTableEntry& s = section_table[i];
+            if (found_in_memory[i] || s.size < 4 || s.num_funcs == 0 || a < s.ram_addr || a >= s.ram_addr + s.size) continue;
+            const uint32_t off = a - s.ram_addr;
+            uint32_t n = 0, ok = 0;
+            for (uint32_t k = 0; k < 64 && off + 4 * k + 4 <= s.size; k++) {
+                const uint32_t va = a + 4 * k;
+                uint32_t pa = 0, mw = 0;
+                if (va >= 0x80000000u && va < 0xC0000000u) {
+                    pa = va & 0x1FFFFFFFu;
+                    if (pa + 4 > 0x800000u) break;
+                    mw = *(uint32_t*)(base + pa);
+                } else if (n64rs_tlb_translate(va, &pa)) {
+                    if (pa + 4 > 0x800000u) break;
+                    mw = *(uint32_t*)(base + pa);
+                } else if (k == 0 && va == a && n64rs_tlb_code_miss(va) && n64rs_tlb_translate(va, &pa)) {
+                    // not mapped yet: the TLB miss comes first (the game's
+                    // refill routine or fault handler maps its page: GoldenEye
+                    // 007 pages its code at 0x7F000000 in as it is called)
+                    if (pa + 4 > 0x800000u) break;
+                    mw = *(uint32_t*)(base + pa);
+                } else if (n64rs_tlb_demand_paged(va)) {
+                    // not mapped by the game: a demand-paged module reads
+                    // through its own view (filled from the ROM on first touch)
+                    mw = *(volatile uint32_t*)(base + 0x80000000ull + va);
+                } else {
+                    // nothing there at all (the game took the mapping away):
+                    // reading the view would crash; this section is not here
+                    break;
+                }
+                uint32_t rw = 0;
+                if (n64rs_cart_read32(0x10000000u + s.rom_addr + off + 4 * k, &rw) != 0) break;
+                n++;
+                if (mw == rw) ok++;
+            }
+            static const bool dbg = std::getenv("N64RS_MISS_DEBUG") != nullptr;
+            if (dbg) std::fprintf(stderr, "[N64RS] miss 0x%08X: section %u (rom 0x%06X ram 0x%08X) memory matches %u of %u words\n", a, (unsigned)i, s.rom_addr, s.ram_addr, ok, n);
+            if (n >= 16 && ok == n) {
+                found_in_memory[i] = true;
+                load_overlays(s.rom_addr, (int32_t)s.ram_addr, s.size);
+                std::fprintf(stderr, "[N64RS] code module found in memory: rom=0x%06X ram=0x%08X size=0x%X\n", s.rom_addr, s.ram_addr, s.size);
+                return 1;
+            }
+        }
+    }
+#endif
+    // TLB-mapped code: copied from the ROM (FIND OVERLAYS maps it), or built in
+    // RAM (unpacked): then it is snapshotted like any RAM code, at its mapped address
+    const bool mapped = a < 0x80000000u || a >= 0xC0000000u;
+    if (mapped) {
+        uint32_t pa = 0;
+        // nothing mapped: a TLB miss the game's own fault handler answers
+        if (!n64rs_tlb_translate(a, &pa) && !(n64rs_tlb_code_miss(a) && n64rs_tlb_translate(a, &pa))) return 0;
+        if (n64rs_note_tlb_code(a, pa)) return 0;
+    } else {
+        if (a >= 0x80800000u) return 0;
+        n64rs_note_code_load(a);
+    }
+    auto word = [&](uint32_t v) { uint32_t w = 0; studio_vword(base, v, &w); return w; };
+    if (mapped) {
+        // the game may still be writing the code it mapped there (unpacking it):
+        // wait until it holds still before matching or saving it
+        uint32_t last = 0;
+        for (int k = 0; k < 20; k++) {
+            uint32_t h = 2166136261u;
+            for (uint32_t v = a; v < a + 0x2000u; v += 4) { h ^= word(v); h *= 16777619u; }
+            if (k && h == last) break;
+            last = h;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+    }
+#ifdef STUDIO_HAS_SECTION_TABLE
+    // a module registered before: its functions are there to be had again
+    // (a lookup can miss while another thread adds a module's functions)
+    bool* registered = studio_ram_registered;
+    // the game may have just put another module where a registered one was
+    // (only where the switch put this address: another module changing elsewhere is no answer
+    // for it. Ocarina of Time's 0x8038518C switched as 0x8024A450 was called; the miss
+    // counted as handled, nothing was matched or saved there, and every run ended the same)
+    studio_ram_check_once(false, false);
+    for (size_t i = 0; i < sizeof(studio_ram_modules) / sizeof(studio_ram_modules[0]); i++) {
+        const auto& m = studio_ram_modules[i];
+        if (!registered[i] || !m[1] || a < m[0] || a >= m[0] + m[1]) continue;
+        // modules can overlap (Banjo-Kazooie's parts): only one with a function here will do
+        if (!studio_module_has_func(m[2], m[1], a)) continue;
+        load_overlays(m[2], (int32_t)m[0], m[1]);
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof(studio_ram_modules) / sizeof(studio_ram_modules[0]); i++) {
+        const auto& m = studio_ram_modules[i];
+        if (!m[1] || a < m[0] || a >= m[0] + m[1]) continue;
+        if (!studio_module_has_func(m[2], m[1], a)) continue;
+        uint32_t h = 2166136261u;
+        for (uint32_t v = m[0] + m[5]; v < m[0] + m[5] + m[4]; v += 4) { h ^= word(v); h *= 16777619u; }
+        if (h != m[3]) continue;
+        load_overlays(m[2], (int32_t)m[0], m[1]);
+        registered[i] = true;
+        std::fprintf(stderr, "[N64RS] RAM code module registered: ram=0x%08X size=0x%X\n", m[0], m[1]);
+        return 1;
+    }
+#endif
+#ifdef STUDIO_HAS_SECTION_TABLE
+    // inside a section recompiled from ROM: a function the analysis missed,
+    // not code built in RAM (FIND FUNCTIONS, not a snapshot, is the fix)
+    for (size_t i = 0; i < ARRLEN(section_table); i++) {
+        const SectionTableEntry& s = section_table[i];
+        if (s.rom_addr < 0x10000000u && a >= s.ram_addr && a < s.ram_addr + s.size && s.rom_addr + s.size <= 0x4000000u && i < ARRLEN(section_table)) {
+            bool ram_mod = false;
+            for (const auto& m : studio_ram_modules) if (m[1] && m[2] == s.rom_addr) ram_mod = true;
+            // other instructions in memory than the section's ROM bytes there (not the
+            // same ones relocated): the game copied other code over it (Beetle Adventure
+            // Racing's 0x80040A40, a function laid over the tail of the module at
+            // 0x800401B8). That is code built in RAM: snapshot it
+            int differ = 0, seen = 0;
+            for (uint32_t k = 0; k < 8 && (a - s.ram_addr) + 4 * k + 4 <= s.size; k++) {
+                uint32_t mw = 0, rw = 0;
+                if (!studio_vword(base, (a & ~3u) + 4 * k, &mw)) break;
+                if (n64rs_cart_read32(0x10000000u + s.rom_addr + ((a & ~3u) - s.ram_addr) + 4 * k, &rw) != 0) break;
+                seen++;
+                if (mw != rw && ((mw >> 26) != (rw >> 26) || ((mw >> 26) != 2 && (mw >> 26) != 3 && (mw >> 16) != (rw >> 16)))) differ++;
+            }
+            if (seen == 8 && differ >= 4) continue;
+            if (!ram_mod) return 0;
+        }
+    }
+#endif
+    // unknown: keep a snapshot of the RAM around it
+    uint32_t lo = a >= 0x80020000u ? a - 0x20000u : 0x80000000u;
+    // modules run on well past their entry (a whole program part): keep 512 KB after it
+    uint32_t hi = a + 0x80000u <= 0x80800000u ? a + 0x80000u : 0x80800000u;
+    if (mapped) {
+        // as far as the mapping goes either way
+        uint32_t w = 0;
+        lo = a & ~3u;
+        while (a - lo < 0x20000u && studio_vword(base, lo - 4, &w)) lo -= 4;
+        hi = a & ~3u;
+        while (hi - a < 0x80000u && studio_vword(base, hi, &w)) hi += 4;
+    }
+    char name[80];
+    if (mapped) {
+        // several modules take turns at one mapped address: one file each
+        uint32_t h = 2166136261u;
+        for (uint32_t v = a; v < a + 0x100u; v += 4) { h ^= word(v); h *= 16777619u; }
+        std::snprintf(name, sizeof(name), "n64rs_ram_code_%08X_%08X_v%08X.bin", lo, a, h);
+    } else {
+        std::snprintf(name, sizeof(name), "n64rs_ram_code_%08X_%08X.bin", lo, a);
+        // a snapshot of other code at this address is there already (Monaco Grand Prix puts its
+        // race program where its menu program was): keep both, this one as a variant
+        if (FILE* old = std::fopen(name, "rb")) {
+            bool same = true;
+            if (std::fseek(old, (long)(a - lo), SEEK_SET) == 0) {
+                for (uint32_t v = a; v < a + 0x100u && same; v += 4) {
+                    uint8_t be[4];
+                    if (std::fread(be, 1, 4, old) != 4) { same = false; break; }
+                    same = word(v) == ((uint32_t)be[0] << 24 | (uint32_t)be[1] << 16 | (uint32_t)be[2] << 8 | be[3]);
+                }
+            } else same = false;
+            std::fclose(old);
+            if (!same) {
+                uint32_t h = 2166136261u;
+                for (uint32_t v = a; v < a + 0x100u; v += 4) { h ^= word(v); h *= 16777619u; }
+                std::snprintf(name, sizeof(name), "n64rs_ram_code_%08X_%08X_v%08X.bin", lo, a, h);
+            }
+        }
+    }
+    if (FILE* f = std::fopen(name, "wb")) {
+        for (uint32_t v = lo; v < hi; v += 4) {
+            const uint32_t w = word(v);
+            const uint8_t be[4] = { (uint8_t)(w >> 24), (uint8_t)(w >> 16), (uint8_t)(w >> 8), (uint8_t)w };
+            std::fwrite(be, 1, 4, f);
+        }
+        std::fclose(f);
+        std::fprintf(stderr, "[N64RS] code at 0x%08X exists only in RAM: saved %s (run FIND OVERLAYS, then rebuild)\n", a, name);
+    }
+    return 0;
+}
+
+// a syscall instruction (debug builds left in some games): nothing to do on PC
+extern "C" void recomp_syscall_handler(uint8_t* rdram, recomp_context* ctx, int32_t instruction_vram) {
+    (void)rdram; (void)ctx;
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 4) std::fprintf(stderr, "[N64RS] syscall at 0x%08X ignored\n", (uint32_t)instruction_vram);
+}
+
+extern "C" uint8_t* n64rs_rdram_base();
+extern "C" void n64rs_tlb_add_paged_region(uint32_t vram, uint32_t size, const uint8_t* data, uint32_t data_size);
+extern "C" void n64rs_tlb_set_fault_var(uint32_t addr);
+// the game's __osFaultedThread (0 when the game has no fault handler)
+static const uint32_t studio_fault_var = __FAULTVAR__;
+// the game's __osRunningThread (0 when not found)
+extern "C" void n64rs_set_running_thread_var(uint32_t addr);
+static const uint32_t studio_running_var = __RUNVAR__;
+
+// Modules that run at TLB addresses: { vram, rom start, rom end, memory size }.
+// Games that page these in on TLB misses get them backed straight from the ROM.
+static const uint32_t studio_tlb_modules[][4] = { __TLBMODULES__ };
+static std::vector<uint8_t> g_rom_image;
+extern "C" void unload_overlays(int32_t ram_addr, uint32_t size);
+extern "C" void n64rs_tlb_set_map_callback(void (*cb)(uint32_t vaddr, uint32_t size));
+// The game mapped other memory at a TLB address (Castlevania maps each unpacked
+// overlay at 0x0F000000 in turn): a module recompiled for what was there before
+// must not keep running; one that matches the new contents takes its place.
+static void studio_tlb_changed(uint32_t v, uint32_t size) {
+#ifdef STUDIO_HAS_SECTION_TABLE
+    uint8_t* base = n64rs_rdram_base();
+    const size_t count = sizeof(studio_ram_modules) / sizeof(studio_ram_modules[0]);
+    if (!base || count <= 1) return;
+    for (size_t i = 0; i < count; i++) {
+        const auto& m = studio_ram_modules[i];
+        if (!studio_ram_registered[i] || !m[1] || m[0] >= v + size || v >= m[0] + m[1]) continue;
+        if (studio_ram_hash(base, m[0] + m[5], m[4]) == m[3]) continue;
+        unload_overlays((int32_t)m[0], m[1]);
+        studio_ram_registered[i] = false;
+        for (size_t j = 0; j < count; j++) {
+            const auto& o = studio_ram_modules[j];
+            if (j == i || !o[1] || o[0] >= m[0] + m[1] || m[0] >= o[0] + o[1] || studio_ram_hash(base, o[0] + o[5], o[4]) != o[3]) continue;
+            load_overlays(o[2], (int32_t)o[0], o[1]);
+            studio_ram_registered[j] = true;
+            break;
+        }
+    }
+#else
+    (void)v; (void)size;
+#endif
+}
+static void studio_register_paged_modules(const std::filesystem::path& rom_path) {
+    n64rs_tlb_set_map_callback(studio_tlb_changed);
+    if (studio_fault_var) n64rs_tlb_set_fault_var(studio_fault_var);
+    if (studio_running_var) n64rs_set_running_thread_var(studio_running_var);
+    if (sizeof(studio_tlb_modules) / sizeof(studio_tlb_modules[0]) <= 1) return;
+    std::ifstream f{ rom_path, std::ios::binary };
+    if (!f) return;
+    g_rom_image.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+    auto& d = g_rom_image;
+    if (d.size() < 0x40) return;
+    if (d[0] == 0x37 && d[1] == 0x80) { for (size_t i = 0; i + 1 < d.size(); i += 2) std::swap(d[i], d[i + 1]); }
+    else if (d[0] == 0x40 && d[1] == 0x12) { for (size_t i = 0; i + 3 < d.size(); i += 4) { std::swap(d[i], d[i + 3]); std::swap(d[i + 1], d[i + 2]); } }
+    for (const auto& m : studio_tlb_modules) {
+        if (m[3] == 0 || m[2] > d.size() || m[1] >= m[2]) continue;
+        n64rs_tlb_add_paged_region(m[0], m[3], d.data() + m[1], m[2] - m[1]);
+    }
+}
+
+static void fatal_message(const char* msg) {
+    std::fprintf(stderr, "%s\n", msg ? msg : "Unknown runtime error");
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "N64 Recomp Studio", msg ? msg : "Unknown runtime error", g_window);
+}
+
+static ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::gfx_data_t) {
+    g_window = SDL_CreateWindow("__TITLE__ - N64 Recomp Studio",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 720,
+        SDL_WINDOW_RESIZABLE | SDL_WINDOW_VULKAN);
+    window = g_window;
+    if (!g_window) {
+        fatal_message(SDL_GetError());
+        std::exit(EXIT_FAILURE);
+    }
+    SDL_SysWMinfo wm{};
+    SDL_VERSION(&wm.version);
+    if (!SDL_GetWindowWMInfo(g_window, &wm)) {
+        fatal_message(SDL_GetError());
+        std::exit(EXIT_FAILURE);
+    }
+#ifdef _WIN32
+    return ultramodern::renderer::WindowHandle{wm.info.win.window, GetCurrentThreadId()};
+#else
+    return g_window;
+#endif
+}
+
+// ---- input: keyboard and any SDL game controller drive N64 controller 1
+// Keyboard: arrows/WASD stick, X = A, C = B, Z = Z, Enter = Start, Q = L, E = R,
+// I/J/K/L = C buttons, T/F/G/H = D-pad.
+static std::atomic<uint32_t> g_pad_buttons{0};
+static std::atomic<int32_t> g_pad_x{0}, g_pad_y{0}; // stick * 10000
+// every connected pad drives controller 1: real game controllers through SDL's
+// mapping database, anything else (generic USB pads) as a raw joystick
+static std::vector<SDL_GameController*> g_pads;
+static std::vector<SDL_Joystick*> g_sticks;
+static std::mutex g_pad_mutex;
+
+static void open_pad(int device_index) {
+    std::lock_guard<std::mutex> lock(g_pad_mutex);
+    SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(device_index);
+    for (auto* c : g_pads) if (SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(c)) == id) return;
+    for (auto* j : g_sticks) if (SDL_JoystickInstanceID(j) == id) return;
+    if (SDL_IsGameController(device_index)) {
+        if (SDL_GameController* c = SDL_GameControllerOpen(device_index)) {
+            g_pads.push_back(c);
+            const char* n = SDL_GameControllerName(c);
+            std::fprintf(stderr, "[N64RS] controller connected: %s\n", n ? n : "(unnamed)");
+        }
+    } else if (SDL_Joystick* j = SDL_JoystickOpen(device_index)) {
+        g_sticks.push_back(j);
+        const char* n = SDL_JoystickName(j);
+        std::fprintf(stderr, "[N64RS] joystick connected (generic mapping): %s, %d axes, %d buttons, %d hats\n",
+            n ? n : "(unnamed)", SDL_JoystickNumAxes(j), SDL_JoystickNumButtons(j), SDL_JoystickNumHats(j));
+    }
+}
+
+static void close_pad(SDL_JoystickID id) {
+    std::lock_guard<std::mutex> lock(g_pad_mutex);
+    for (size_t i = 0; i < g_pads.size(); i++) {
+        if (SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(g_pads[i])) == id) {
+            SDL_GameControllerClose(g_pads[i]);
+            g_pads.erase(g_pads.begin() + i);
+            std::fprintf(stderr, "[N64RS] controller disconnected\n");
+            return;
+        }
+    }
+    for (size_t i = 0; i < g_sticks.size(); i++) {
+        if (SDL_JoystickInstanceID(g_sticks[i]) == id) {
+            SDL_JoystickClose(g_sticks[i]);
+            g_sticks.erase(g_sticks.begin() + i);
+            std::fprintf(stderr, "[N64RS] joystick disconnected\n");
+            return;
+        }
+    }
+}
+
+static void open_all_pads() {
+    for (int i = 0; i < SDL_NumJoysticks(); i++) open_pad(i);
+}
+
+// hot-plug without relying on events (another part of the runtime may read
+// the event queue first): every second, drop unplugged pads and open new ones
+static void rescan_pads() {
+    static Uint32 last = 0;
+    const Uint32 now = SDL_GetTicks();
+    if (now - last < 1000) return;
+    last = now;
+    SDL_JoystickUpdate();
+    {
+        std::lock_guard<std::mutex> lock(g_pad_mutex);
+        for (size_t i = 0; i < g_pads.size();) {
+            if (!SDL_GameControllerGetAttached(g_pads[i])) { SDL_GameControllerClose(g_pads[i]); g_pads.erase(g_pads.begin() + i); std::fprintf(stderr, "[N64RS] controller disconnected\n"); }
+            else i++;
+        }
+        for (size_t i = 0; i < g_sticks.size();) {
+            if (!SDL_JoystickGetAttached(g_sticks[i])) { SDL_JoystickClose(g_sticks[i]); g_sticks.erase(g_sticks.begin() + i); std::fprintf(stderr, "[N64RS] joystick disconnected\n"); }
+            else i++;
+        }
+    }
+    int open_count;
+    {
+        std::lock_guard<std::mutex> lock(g_pad_mutex);
+        open_count = (int)(g_pads.size() + g_sticks.size());
+    }
+    if (SDL_NumJoysticks() != open_count) open_all_pads();
+}
+
+static Uint32 g_key_down_at[SDL_NUM_SCANCODES] = {};
+
+// N64RS_INPUT_SCRIPT=file: timed presses for hidden tests (texture dumps, smoke runs).
+// Each line: <start seconds> <duration seconds> <buttons and stick>, e.g.
+//   30 0.3 START        40 6 x=0 y=1 A        (A B Z START L R CU CD CL CR DU DD DL DR)
+// "loop <seconds>" repeats the script from the top after that many seconds.
+// Also "<at> dump <file>" (RDRAM snapshot, N64 byte order) and
+// "<at> <dur> poke <addr> <value> [1|2|4]" (holds a RAM value while active) for finding game state.
+struct ScriptStep { double at, dur; uint32_t buttons; float x, y; bool stick; int kind = 0; uint32_t addr = 0, val = 0, size = 1; std::string file; bool done = false; };
+extern "C" uint8_t* n64rs_rdram_base();
+static void script_ram_op(ScriptStep& st) {
+    uint8_t* base = n64rs_rdram_base();
+    if (!base) return;
+    if (st.kind == 1) {
+        if (st.done) return;
+        st.done = true;
+        if (FILE* f = std::fopen(st.file.c_str(), "wb")) {
+            for (uint32_t a = 0; a < 8u * 1024 * 1024; a++) std::fputc(base[a ^ 3], f);
+            std::fclose(f);
+            std::fprintf(stderr, "[N64RS] input script: RAM dumped to %s\n", st.file.c_str());
+        }
+        return;
+    }
+    const uint32_t a = st.addr & 0x7FFFFFu;
+    for (uint32_t i = 0; i < st.size && a + i < 8u * 1024 * 1024; i++)
+        base[(a + i) ^ 3] = (uint8_t)(st.val >> (8 * (st.size - 1 - i)));
+}
+static std::vector<ScriptStep> g_script;
+static double g_script_loop = 0.0;
+static Uint32 g_script_t0 = 0;
+static bool g_script_loaded = false;
+static void load_input_script() {
+    g_script_loaded = true;
+    const char* path = std::getenv("N64RS_INPUT_SCRIPT");
+    if (!path || !*path) return;
+    std::ifstream f(path);
+    std::string line;
+    static const std::pair<const char*, uint32_t> names[] = {
+        {"A", 0x8000}, {"B", 0x4000}, {"Z", 0x2000}, {"START", 0x1000}, {"DU", 0x0800}, {"DD", 0x0400}, {"DL", 0x0200}, {"DR", 0x0100},
+        {"L", 0x0020}, {"R", 0x0010}, {"CU", 0x0008}, {"CD", 0x0004}, {"CL", 0x0002}, {"CR", 0x0001}};
+    while (std::getline(f, line)) {
+        std::istringstream in(line);
+        std::string first;
+        if (!(in >> first) || first[0] == '#') continue;
+        if (first == "loop") { in >> g_script_loop; continue; }
+        ScriptStep st{std::atof(first.c_str()), 0.2, 0, 0.0f, 0.0f, false};
+        {
+            std::string second;
+            std::streampos p = in.tellg();
+            if (in >> second && second == "dump") { st.kind = 1; st.dur = 1.0; in >> st.file; g_script.push_back(st); continue; }
+            in.clear();
+            in.seekg(p);
+        }
+        in >> st.dur;
+        {
+            std::streampos p = in.tellg();
+            std::string kw;
+            if (in >> kw && kw == "poke") {
+                std::string a, v;
+                st.kind = 2;
+                in >> a >> v;
+                st.addr = (uint32_t)std::strtoul(a.c_str(), nullptr, 16);
+                st.val = (uint32_t)std::strtoul(v.c_str(), nullptr, 16);
+                if (!(in >> st.size) || (st.size != 1 && st.size != 2 && st.size != 4)) st.size = 1;
+                g_script.push_back(st);
+                continue;
+            }
+            in.clear();
+            in.seekg(p);
+        }
+        std::string t;
+        while (in >> t) {
+            if (t.rfind("x=", 0) == 0) { st.x = (float)std::atof(t.c_str() + 2); st.stick = true; continue; }
+            if (t.rfind("y=", 0) == 0) { st.y = (float)std::atof(t.c_str() + 2); st.stick = true; continue; }
+            for (const auto& n : names) if (t == n.first) st.buttons |= n.second;
+        }
+        g_script.push_back(st);
+    }
+    std::fprintf(stderr, "[N64RS] input script: %zu steps from %s\n", g_script.size(), path);
+}
+static void script_input(uint32_t& b, float& x, float& y) {
+    if (!g_script_loaded) load_input_script();
+    if (g_script.empty()) return;
+    const Uint32 now = SDL_GetTicks();
+    if (!g_script_t0) g_script_t0 = now;
+    double t = (now - g_script_t0) / 1000.0;
+    if (g_script_loop > 0.0) t = std::fmod(t, g_script_loop);
+    for (ScriptStep& st : g_script) {
+        if (t < st.at || t >= st.at + st.dur) continue;
+        if (st.kind) { script_ram_op(st); continue; }
+        b |= st.buttons;
+        if (st.stick) { x = st.x; y = st.y; }
+    }
+}
+
+static void sample_input() {
+    const Uint8* live = SDL_GetKeyboardState(nullptr);
+    Uint8 k[SDL_NUM_SCANCODES];
+    const Uint32 now = SDL_GetTicks();
+    for (int i = 0; i < SDL_NUM_SCANCODES; i++) k[i] = live[i] || (g_key_down_at[i] && now - g_key_down_at[i] < 60);
+    uint32_t b = 0;
+    float x = 0.0f, y = 0.0f;
+    if (k[SDL_SCANCODE_LEFT] || k[SDL_SCANCODE_A]) x -= 1.0f;
+    if (k[SDL_SCANCODE_RIGHT] || k[SDL_SCANCODE_D]) x += 1.0f;
+    if (k[SDL_SCANCODE_UP] || k[SDL_SCANCODE_W]) y += 1.0f;
+    if (k[SDL_SCANCODE_DOWN] || k[SDL_SCANCODE_S]) y -= 1.0f;
+    if (k[SDL_SCANCODE_X] || k[SDL_SCANCODE_SPACE]) b |= 0x8000;
+    if (k[SDL_SCANCODE_C] || k[SDL_SCANCODE_LSHIFT]) b |= 0x4000;
+    if (k[SDL_SCANCODE_Z]) b |= 0x2000;
+    if (k[SDL_SCANCODE_RETURN]) b |= 0x1000;
+    if (k[SDL_SCANCODE_T]) b |= 0x0800;
+    if (k[SDL_SCANCODE_G]) b |= 0x0400;
+    if (k[SDL_SCANCODE_F]) b |= 0x0200;
+    if (k[SDL_SCANCODE_H]) b |= 0x0100;
+    if (k[SDL_SCANCODE_Q]) b |= 0x0020;
+    if (k[SDL_SCANCODE_E]) b |= 0x0010;
+    if (k[SDL_SCANCODE_I]) b |= 0x0008;
+    if (k[SDL_SCANCODE_K]) b |= 0x0004;
+    if (k[SDL_SCANCODE_J]) b |= 0x0002;
+    if (k[SDL_SCANCODE_L]) b |= 0x0001;
+    float sx = 0.0f, sy = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_pad_mutex);
+        for (SDL_GameController* c : g_pads) {
+            auto btn = [c](SDL_GameControllerButton bt) { return SDL_GameControllerGetButton(c, bt) != 0; };
+            auto axis = [c](SDL_GameControllerAxis a) { return SDL_GameControllerGetAxis(c, a) / 32767.0f; };
+            if (btn(SDL_CONTROLLER_BUTTON_A)) b |= 0x8000;
+            if (btn(SDL_CONTROLLER_BUTTON_B) || btn(SDL_CONTROLLER_BUTTON_X)) b |= 0x4000;
+            if (axis(SDL_CONTROLLER_AXIS_TRIGGERLEFT) > 0.3f) b |= 0x2000;
+            if (btn(SDL_CONTROLLER_BUTTON_START)) b |= 0x1000;
+            if (btn(SDL_CONTROLLER_BUTTON_DPAD_UP)) b |= 0x0800;
+            if (btn(SDL_CONTROLLER_BUTTON_DPAD_DOWN)) b |= 0x0400;
+            if (btn(SDL_CONTROLLER_BUTTON_DPAD_LEFT)) b |= 0x0200;
+            if (btn(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)) b |= 0x0100;
+            if (btn(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)) b |= 0x0020;
+            if (btn(SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) || axis(SDL_CONTROLLER_AXIS_TRIGGERRIGHT) > 0.3f) b |= 0x0010;
+            if (btn(SDL_CONTROLLER_BUTTON_Y)) b |= 0x0008;
+            const float rx = axis(SDL_CONTROLLER_AXIS_RIGHTX), ry = axis(SDL_CONTROLLER_AXIS_RIGHTY);
+            if (ry < -0.5f) b |= 0x0008;
+            if (ry > 0.5f) b |= 0x0004;
+            if (rx < -0.5f) b |= 0x0002;
+            if (rx > 0.5f) b |= 0x0001;
+            const float lx = axis(SDL_CONTROLLER_AXIS_LEFTX), ly = -axis(SDL_CONTROLLER_AXIS_LEFTY);
+            if (lx * lx + ly * ly > sx * sx + sy * sy) { sx = lx; sy = ly; }
+        }
+        // generic USB pads: axes 0/1 = stick, axes 2/3 (or 3/4) = C buttons,
+        // hat = d-pad; buttons 0 A, 1 B, 2 B, 3 C-up, 4 L, 5 R, 6 Z, 7 Z,
+        // 8/9 Start (the usual layout of PC-style and N64-style USB pads)
+        for (SDL_Joystick* j : g_sticks) {
+            const int na = SDL_JoystickNumAxes(j), nb = SDL_JoystickNumButtons(j);
+            auto ax = [j, na](int i) { return i < na ? SDL_JoystickGetAxis(j, i) / 32767.0f : 0.0f; };
+            auto bt = [j, nb](int i) { return i < nb && SDL_JoystickGetButton(j, i) != 0; };
+            if (bt(0)) b |= 0x8000;
+            if (bt(1) || bt(2)) b |= 0x4000;
+            if (bt(3)) b |= 0x0008;
+            if (bt(4)) b |= 0x0020;
+            if (bt(5)) b |= 0x0010;
+            if (bt(6) || bt(7)) b |= 0x2000;
+            if (bt(8) || bt(9)) b |= 0x1000;
+            if (SDL_JoystickNumHats(j) > 0) {
+                const Uint8 h = SDL_JoystickGetHat(j, 0);
+                if (h & SDL_HAT_UP) b |= 0x0800;
+                if (h & SDL_HAT_DOWN) b |= 0x0400;
+                if (h & SDL_HAT_LEFT) b |= 0x0200;
+                if (h & SDL_HAT_RIGHT) b |= 0x0100;
+            }
+            const float lx = ax(0), ly = -ax(1);
+            if (lx * lx + ly * ly > sx * sx + sy * sy) { sx = lx; sy = ly; }
+            if (na >= 4) {
+                const float rx = ax(na >= 5 ? 3 : 2), ry = ax(na >= 5 ? 4 : 3);
+                if (ry < -0.5f) b |= 0x0008;
+                if (ry > 0.5f) b |= 0x0004;
+                if (rx < -0.5f) b |= 0x0002;
+                if (rx > 0.5f) b |= 0x0001;
+            }
+        }
+    }
+    // small dead zone, then the pad wins over the keyboard
+    if (sx * sx + sy * sy > 0.15f * 0.15f) {
+        const float m = std::sqrt(sx * sx + sy * sy);
+        const float scaled = std::min(1.0f, (m - 0.15f) / 0.85f);
+        x = sx / m * scaled;
+        y = sy / m * scaled;
+    }
+    script_input(b, x, y);
+    g_pad_buttons.store(b);
+    g_pad_x.store((int32_t)(x * 10000.0f));
+    g_pad_y.store((int32_t)(y * 10000.0f));
+}
+
+static bool studio_get_input(int controller, uint16_t* buttons, float* x, float* y) {
+    if (controller != 0) return false;
+    *buttons = (uint16_t)g_pad_buttons.load();
+    *x = g_pad_x.load() / 10000.0f;
+    *y = g_pad_y.load() / 10000.0f;
+    // input log (play.log): what the game is given whenever it changes, so a
+    // "the game ignores my keys" report shows whether the keys reached it
+    {
+        static uint32_t last = 0xFFFFFFFFu;
+        static int logged = 0;
+        static uint32_t reads = 0;
+        reads++;
+        const int sx = (int)(*x * 80.0f), sy = (int)(*y * 80.0f);
+        const uint32_t now = ((uint32_t)*buttons << 16) | ((uint32_t)(uint8_t)(int8_t)sx << 8) | (uint32_t)(uint8_t)(int8_t)sy;
+        if (now != last && logged < 300) {
+            last = now;
+            logged++;
+            std::fprintf(stderr, "[N64RS] input: buttons=%04X stick=(%d,%d) (game read #%u)\n", *buttons, sx, sy, reads);
+        }
+    }
+    return true;
+}
+
+static ultramodern::input::connected_device_info_t studio_device_info(int controller) {
+    ultramodern::input::connected_device_info_t info{};
+    if (controller == 0) info.connected_device = ultramodern::input::Device::Controller;
+    return info;
+}
+
+static void studio_set_rumble(int controller, bool on) {
+    if (controller != 0) return;
+    std::lock_guard<std::mutex> lock(g_pad_mutex);
+    for (auto* c : g_pads) SDL_GameControllerRumble(c, on ? 0xC000 : 0, on ? 0xC000 : 0, on ? 1000 : 0);
+    for (auto* j : g_sticks) SDL_JoystickRumble(j, on ? 0xC000 : 0, on ? 0xC000 : 0, on ? 1000 : 0);
+}
+
+// ---- audio: the game's mixed stereo samples go straight to SDL
+static SDL_AudioDeviceID g_audio = 0;
+static uint32_t g_audio_rate = 0;
+static void studio_set_frequency(uint32_t freq) {
+    if (freq == 0 || freq == g_audio_rate) return;
+    if (g_audio) SDL_CloseAudioDevice(g_audio);
+    SDL_AudioSpec want{}, have{};
+    want.freq = (int)freq;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 1024;
+    g_audio = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    g_audio_rate = freq;
+    if (g_audio) SDL_PauseAudioDevice(g_audio, 0);
+    std::fprintf(stderr, "[N64RS] audio %u Hz -> %s\n", freq, g_audio ? "opened" : SDL_GetError());
+}
+static void studio_queue_samples(int16_t* data, size_t count) {
+    if (!g_audio) return;
+    // keep latency low: if more than ~6 frames are already waiting, drop this buffer
+    if (g_audio_rate && SDL_GetQueuedAudioSize(g_audio) > (g_audio_rate / 60) * 4 * 6) return;
+    // samples arrive as N64 words: swap each pair into left/right order
+    static std::vector<int16_t> buf;
+    buf.resize(count);
+    for (size_t i = 0; i + 1 < count; i += 2) { buf[i] = data[i + 1]; buf[i + 1] = data[i]; }
+    SDL_QueueAudio(g_audio, buf.data(), (Uint32)(count * sizeof(int16_t)));
+}
+static size_t studio_frames_remaining() {
+    if (!g_audio) return 0;
+    return SDL_GetQueuedAudioSize(g_audio) / (2 * sizeof(int16_t));
+}
+
+static void update_gfx(void*) {
+    SDL_Event e{};
+    while (SDL_PollEvent(&e)) {
+        if (e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.scancode < SDL_NUM_SCANCODES) {
+            g_key_down_at[e.key.keysym.scancode] = SDL_GetTicks() | 1;
+        }
+        if (e.type == SDL_JOYDEVICEADDED) open_pad(e.jdevice.which);
+        if (e.type == SDL_JOYDEVICEREMOVED) close_pad(e.jdevice.which);
+        if (e.type == SDL_QUIT) {
+            ultramodern::quit();
+            // if a game thread is stuck the normal shutdown never finishes
+            std::thread([]() { std::this_thread::sleep_for(std::chrono::seconds(2)); std::_Exit(0); }).detach();
+        }
+    }
+    rescan_pads();
+    sample_input();
+}
+
+static RspUcodeFunc* get_rsp_microcode(const OSTask* task) {
+    // logged even before any microcode is recompiled: the sound step finds
+    // the game's microcode from this line
+    if (task) {
+        static int logged = 0;
+        if (logged < 4 && task->t.type != 1) {
+            logged++;
+            std::fprintf(stderr, "[N64RS] RSP task type %u ucode=0x%08X size=0x%X data=0x%08X data_size=0x%X boot=0x%08X\n",
+                (unsigned)task->t.type, (uint32_t)task->t.ucode, (uint32_t)task->t.ucode_size, (uint32_t)task->t.ucode_data,
+                (uint32_t)task->t.ucode_data_size, (uint32_t)task->t.ucode_boot);
+        }
+    }
+#ifndef STUDIO_RSP_RECOMPILED
+    if (task && task->t.type != 1) return nullptr; // the RSP interpreter runs it
+#endif
+#ifdef STUDIO_HAS_RSP
+    if (task) {
+        uint32_t want = static_cast<uint32_t>(task->t.ucode) & 0x1FFFFFFFu;
+        size_t count = 0;
+        RspUcodeFunc* only = nullptr;
+        for (const StudioUcode* u = studio_ucodes; u->func; u++) {
+            if ((u->vram & 0x1FFFFFFFu) == want) return u->func;
+            count++;
+            only = u->func;
+        }
+        // one candidate and an audio task: it's that one, wherever it was copied
+        if (count == 1 && task->t.type == 2) return only;
+    }
+#endif
+    std::fprintf(stderr,
+        "[N64RS] RSP task type %u: no recompiled microcode matches it\n",
+        task ? static_cast<unsigned>(task->t.type) : 0u);
+    return nullptr;
+}
+
+extern "C" void recomp_entrypoint(uint8_t* rdram, recomp_context* ctx);
+gpr get_entrypoint_address();
+
+// ---- crash diagnostics: written to stderr (the studio saves it in logs/play.log)
+#ifdef _WIN32
+#include <csignal>
+static void studio_print_addr(const char* tag, void* addr) {
+    HMODULE mod = nullptr;
+    char name[MAX_PATH] = "?";
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)addr, &mod) && mod) {
+        GetModuleFileNameA(mod, name, MAX_PATH);
+    }
+    const char* base = std::strrchr(name, '\\');
+    std::fprintf(stderr, "[N64RS]   %s %s+0x%llx\n", tag, base ? base + 1 : name,
+        (unsigned long long)((uintptr_t)addr - (uintptr_t)mod));
+}
+static void studio_print_stack() {
+    void* frames[48];
+    USHORT n = CaptureStackBackTrace(1, 48, frames, nullptr);
+    for (USHORT i = 0; i < n; i++) studio_print_addr("at", frames[i]);
+}
+extern "C" void (*n64rs_trace_where_hook)(void);
+static LONG CALLBACK studio_veh(EXCEPTION_POINTERS* ep) {
+    auto* r = ep->ExceptionRecord;
+    if (r->ExceptionCode == 0xE06D7363 && r->NumberParameters >= 4 && r->ExceptionInformation[2]) {
+        uintptr_t base = r->ExceptionInformation[3];
+        const int* ti = (const int*)r->ExceptionInformation[2];
+        const int* cta = (const int*)(base + ti[3]);
+        int count = cta[0];
+        const char* first = "?";
+        const char* what = nullptr;
+        for (int i = 0; i < count; i++) {
+            const int* ct = (const int*)(base + cta[1 + i]);
+            const char* tname = (const char*)(base + ct[1]) + 16;
+            if (i == 0) first = tname;
+            if (std::strcmp(tname, ".?AVexception@std@@") == 0) {
+                const char* obj = (const char*)r->ExceptionInformation[1] + ct[2];
+                what = reinterpret_cast<const std::exception*>(obj)->what();
+            }
+        }
+        std::fprintf(stderr, "[N64RS] C++ exception thrown: %s%s%s\n", first, what ? " : " : "", what ? what : "");
+        studio_print_stack();
+    } else if (r->ExceptionCode == 0xC0000005 || r->ExceptionCode == 0xC000001D || r->ExceptionCode == 0xC0000094 ||
+               r->ExceptionCode == 0xC00000FD || r->ExceptionCode == 0xC0000409) {
+        std::fprintf(stderr, "[N64RS] CPU exception 0x%08lX", (unsigned long)r->ExceptionCode);
+        if (r->ExceptionCode == 0xC0000005 && r->NumberParameters >= 2)
+        {
+            std::fprintf(stderr, " (%s address 0x%llx)", r->ExceptionInformation[0] ? "write to" : "read from",
+                (unsigned long long)r->ExceptionInformation[1]);
+            // the same address as the game sees it
+            const uintptr_t base = (uintptr_t)n64rs_rdram_base();
+            const uintptr_t a = (uintptr_t)r->ExceptionInformation[1];
+            if (base && a >= base && a - base < 0x100000000ull)
+                std::fprintf(stderr, " = N64 address 0x%08X", (uint32_t)((a - base) - 0x80000000ull));
+        }
+        std::fprintf(stderr, "\n");
+        studio_print_addr("in", r->ExceptionAddress);
+        if (n64rs_trace_where_hook) n64rs_trace_where_hook(); // Debug build: the game functions it was in
+        studio_ram_check_once(false, true); // code changed in RAM: keep a snapshot of the new version
+        studio_print_stack();
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+// RAM at the moment of a crash (n64rs_crash_rdram.bin next to the exe, 8 MB, host byte order)
+static void studio_dump_rdram() {
+    if (uint8_t* base = n64rs_rdram_base()) {
+        if (FILE* f = std::fopen("n64rs_crash_rdram.bin", "wb")) { std::fwrite(base, 1, 8 * 1024 * 1024, f); std::fclose(f); }
+    }
+}
+static void studio_on_abort(int) {
+    std::fprintf(stderr, "[N64RS] abort() was called\n");
+    // Debug build: which game functions this thread ran last
+    if (n64rs_trace_where_hook) n64rs_trace_where_hook();
+    studio_ram_check_once(false, true);
+    studio_print_stack();
+    studio_dump_rdram();
+    std::_Exit(3);
+}
+// n64rs_funcs.txt next to the exe: where every recompiled game function sits in
+// the exe (start offset, end offset, N64 address, ROM address), so the Studio
+// can turn the exe+0x... addresses in play.log into game function names
+static void studio_write_func_table() {
+#ifdef STUDIO_HAS_SECTION_TABLE
+    FILE* f = std::fopen("n64rs_funcs.txt", "w");
+    if (!f) return;
+    const uintptr_t exe = (uintptr_t)GetModuleHandleW(nullptr);
+    for (size_t i = 0; i < ARRLEN(section_table); i++) {
+        const SectionTableEntry& s = section_table[i];
+        for (size_t k = 0; k < s.num_funcs; k++) {
+            const uintptr_t a = (uintptr_t)s.funcs[k].func;
+            if (a < exe) continue;
+            DWORD64 base = 0;
+            PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry((DWORD64)a, &base, nullptr);
+            const uintptr_t end = fn ? (uintptr_t)base + fn->EndAddress : a + 4;
+            std::fprintf(f, "%llX %llX %08X %X\n", (unsigned long long)(a - exe), (unsigned long long)(end - exe),
+                (unsigned)(s.ram_addr + s.funcs[k].offset), (unsigned)(s.rom_addr + s.funcs[k].offset));
+        }
+    }
+    std::fclose(f);
+#endif
+}
+static void studio_install_diagnostics() {
+    AddVectoredExceptionHandler(1, studio_veh);
+    studio_write_func_table();
+    std::signal(SIGABRT, studio_on_abort);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+}
+#else
+static void studio_install_diagnostics() {}
+#endif
+
+// The runtime only accepts a ROM whose hash matches the registered game.
+// Hash whatever ROM we were given (in big-endian .z64 order), so any dump of
+// this game in any byte order works.
+static uint64_t studio_rom_hash(const std::filesystem::path& p) {
+    std::ifstream f{ p, std::ios::binary };
+    if (!f) return 0;
+    std::vector<uint8_t> d{ std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>() };
+    if (d.size() < 0x40) return 0;
+    d.resize((d.size() + 3) & ~size_t(3));
+    if (d[0] == 0x37 && d[1] == 0x80) { // .v64: swap byte pairs
+        for (size_t i = 0; i + 1 < d.size(); i += 2) std::swap(d[i], d[i + 1]);
+    } else if (d[0] == 0x40 && d[1] == 0x12) { // .n64: little-endian words
+        for (size_t i = 0; i + 3 < d.size(); i += 4) { std::swap(d[i], d[i + 3]); std::swap(d[i + 1], d[i + 2]); }
+    }
+    const uint64_t want = __ROMCRC__;
+    uint64_t have = 0;
+    for (int i = 0x10; i < 0x18; i++) have = (have << 8) | d[i];
+    if (want != 0 && have != want) return 1; // a different game: never matches
+    return XXH3_64bits(d.data(), d.size());
+}
+
+int main(int argc, char** argv) {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    std::setvbuf(stderr, nullptr, _IONBF, 0);
+    std::set_terminate([]() {
+        const char* what = "unknown";
+        try { if (auto e = std::current_exception()) std::rethrow_exception(e); } catch (const std::exception& ex) { what = ex.what(); } catch (...) {}
+        std::fprintf(stderr, "[N64RS] fatal: uncaught exception: %s\n", what);
+        fatal_message(what);
+        std::_Exit(3);
+    });
+    // The recompui menus need an assets folder; run without them unless it exists.
+    if (!std::filesystem::exists("assets/recomp.rcss")) {
+#ifdef _WIN32
+        _putenv("N64RS_NO_UI=1");
+#else
+        setenv("N64RS_NO_UI", "1", 1);
+#endif
+    }
+    studio_install_diagnostics();
+    std::fprintf(stderr, "[N64RS] starting\n");
+    SDL_SetMainReady();
+    // pads keep working when the window isn't focused (e.g. the F1 overlay or
+    // another window on top), and PlayStation/Switch pads use SDL's drivers
+    SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC) != 0) {
+        fatal_message(SDL_GetError());
+        return EXIT_FAILURE;
+    }
+    {
+        // extra controller mappings (SDL_GameControllerDB) shipped next to the exe
+        char* bp = SDL_GetBasePath();
+        std::string db = std::string(bp ? bp : "") + "gamecontrollerdb.txt";
+        if (bp) SDL_free(bp);
+        const int n = SDL_GameControllerAddMappingsFromFile(db.c_str());
+        if (n > 0) std::fprintf(stderr, "[N64RS] loaded %d controller mappings\n", n);
+        open_all_pads();
+        if (SDL_NumJoysticks() == 0) std::fprintf(stderr, "[N64RS] no controller found (keyboard only); plug one in any time\n");
+    }
+
+    // The ROM: given on the command line, or base.z64 (or any .z64/.n64/.v64)
+    // next to the exe, or the copy the studio keeps in the project.
+    std::filesystem::path exe_dir = std::filesystem::current_path();
+    if (char* bp = SDL_GetBasePath()) { exe_dir = std::filesystem::u8path(bp); SDL_free(bp); }
+    std::filesystem::path rom;
+    if (argc > 1) rom = argv[1];
+    else {
+        std::error_code ec;
+        for (const auto& c : { exe_dir / "base.z64", exe_dir / "__ROMREL__" }) {
+            if (std::filesystem::exists(c, ec)) { rom = c; break; }
+        }
+        if (rom.empty()) {
+            for (const auto& e : std::filesystem::directory_iterator(exe_dir, ec)) {
+                auto ext = e.path().extension().string();
+                for (auto& ch : ext) ch = (char)std::tolower((unsigned char)ch);
+                if ((ext == ".z64" || ext == ".n64" || ext == ".v64") && e.path().filename() != "universal.n64.project.z64") { rom = e.path(); break; }
+            }
+        }
+    }
+
+    // Settings and saves live next to the exe, in "userdata".
+    {
+        std::error_code ec;
+        std::filesystem::path user_dir = exe_dir / "userdata";
+        // (an AppImage is read-only: its launcher points this at the player's own folder)
+        if (const char* d = std::getenv("N64RS_DATA_DIR")) user_dir = std::filesystem::u8path(d) / "userdata";
+        std::filesystem::create_directories(user_dir, ec);
+        recomp::register_config_path(user_dir);
+    }
+    recompui::programconfig::set_program_name("__TITLE__");
+    recompui::programconfig::set_program_id(u8"n64rs.universal");
+    recompui::config::create_general_tab({});
+    recompui::config::create_graphics_tab();
+    recompui::config::create_sound_tab();
+    recompui::config::finalize();
+
+    studio_register_paged_modules(rom);
+    studio_watch_ram_modules();
+    recomp::GameEntry game{};
+    game.rom_hash = studio_rom_hash(rom);
+    game.internal_name = "__TITLE__";
+    game.display_name = "__TITLE__";
+    game.game_id = u8"universal.n64.project";
+    game.mod_game_id = "universal";
+    game.save_type = recomp::SaveType::AllowAll;
+    game.is_enabled = true;
+    game.has_compressed_code = false;
+    game.entrypoint_address = get_entrypoint_address();
+    game.entrypoint = recomp_entrypoint;
+    // games built for the 64-bit FPU mode (Status.FR = 1, as IPL3 leaves it)
+    // use odd FPU registers as doubles: every thread starts in that mode
+    if (__FR1__) {
+        game.thread_create_callback = [](uint8_t*, recomp_context* ctx) { ctx->f_odd = &ctx->f1.u32l; ctx->mips3_float_mode = 1; ctx->status_reg |= 0x04000000; };
+        game.on_init_callback = [](uint8_t*, recomp_context* ctx) { ctx->f_odd = &ctx->f1.u32l; ctx->mips3_float_mode = 1; ctx->status_reg |= 0x04000000; };
+        std::fprintf(stderr, "[N64RS] 64-bit FPU mode (FR=1)\n");
+    }
+    supported_games.push_back(game);
+    recomp::register_game(game);
+
+    ultramodern::gfx_callbacks_t gfx{};
+    gfx.create_window = create_window;
+    gfx.update_gfx = update_gfx;
+
+    recomp::rsp::callbacks_t rsp{};
+    rsp.get_rsp_microcode = get_rsp_microcode;
+
+    ultramodern::renderer::callbacks_t renderer{};
+    renderer.create_render_context = [](uint8_t* rdram, ultramodern::renderer::WindowHandle window_handle, bool developer_mode) {
+        return recompui::renderer::create_render_context(
+            rdram, window_handle, ultramodern::renderer::PresentationMode::PresentEarly, developer_mode);
+    };
+
+    ultramodern::error_handling::callbacks_t errors{};
+    errors.message_box = fatal_message;
+
+#ifdef STUDIO_HAS_SECTION_TABLE
+    recomp::overlays::register_overlays(
+        { .code_sections = section_table, .num_code_sections = ARRLEN(section_table), .total_num_sections = num_sections },
+        { .table = overlay_sections_by_index, .len = ARRLEN(overlay_sections_by_index) });
+#endif
+
+    recomp::Configuration cfg{};
+    cfg.project_version = recomp::Version(0, 1, 0);
+    cfg.rsp_callbacks = rsp;
+    cfg.renderer_callbacks = renderer;
+    cfg.gfx_callbacks = gfx;
+    cfg.error_handling_callbacks = errors;
+
+    ultramodern::input::callbacks_t input{};
+    input.get_input = studio_get_input;
+    input.set_rumble = studio_set_rumble;
+    input.get_connected_device_info = studio_device_info;
+    cfg.input_callbacks = input;
+
+    ultramodern::audio_callbacks_t audio{};
+    audio.queue_samples = studio_queue_samples;
+    audio.get_frames_remaining = studio_frames_remaining;
+    audio.set_frequency = studio_set_frequency;
+    cfg.audio_callbacks = audio;
+
+    std::u8string game_id = game.game_id;
+    auto rom_result = recomp::select_rom(rom, game_id);
+    if (rom_result != recomp::RomValidationError::Good) {
+        std::string m;
+        switch (rom_result) {
+            case recomp::RomValidationError::FailedToOpen:
+                m = "Could not find the game ROM.\n\nPut your __TITLE__ ROM next to this exe and name it base.z64, or drag the ROM onto the exe.";
+                break;
+            case recomp::RomValidationError::NotARom:
+                m = "That file is not an N64 ROM:\n" + rom.string();
+                break;
+            default:
+                m = "That ROM is not __TITLE__ (or not the same version this build was made from):\n" + rom.string();
+                break;
+        }
+        std::fprintf(stderr, "[N64RS] %s\n", m.c_str());
+        fatal_message(m.c_str());
+        SDL_Quit();
+        return EXIT_FAILURE;
+    }
+
+    // recomp::start runs the window loop until the game quits, so the game
+    // itself is started from a helper thread once the runtime is up.
+    std::thread([id = game.game_id]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        recomp::start_game(id, {});
+    }).detach();
+    recomp::start(cfg);
+    SDL_Quit();
+    return EXIT_SUCCESS;
+}

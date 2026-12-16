@@ -1,0 +1,210 @@
+// Runtime support for the translated game code: the same helpers recomp.h
+// gives the C version, with the same memory layout and results.
+#![allow(dead_code)]
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FprParts { pub fl: f32, pub fh: f32 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FprWords { pub u32l: u32, pub u32h: u32 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union Fpr { pub d: f64, pub fl: f32, pub u32l: u32, pub u64: u64, pub parts: FprParts, pub words: FprWords }
+impl Fpr {
+    // fh / u32h live in the upper half
+}
+
+#[repr(C)]
+pub struct RecompContext {
+    pub r0: u64, pub r1: u64, pub r2: u64, pub r3: u64, pub r4: u64, pub r5: u64, pub r6: u64, pub r7: u64,
+    pub r8: u64, pub r9: u64, pub r10: u64, pub r11: u64, pub r12: u64, pub r13: u64, pub r14: u64, pub r15: u64,
+    pub r16: u64, pub r17: u64, pub r18: u64, pub r19: u64, pub r20: u64, pub r21: u64, pub r22: u64, pub r23: u64,
+    pub r24: u64, pub r25: u64, pub r26: u64, pub r27: u64, pub r28: u64, pub r29: u64, pub r30: u64, pub r31: u64,
+    pub f0: Fpr, pub f1: Fpr, pub f2: Fpr, pub f3: Fpr, pub f4: Fpr, pub f5: Fpr, pub f6: Fpr, pub f7: Fpr,
+    pub f8: Fpr, pub f9: Fpr, pub f10: Fpr, pub f11: Fpr, pub f12: Fpr, pub f13: Fpr, pub f14: Fpr, pub f15: Fpr,
+    pub f16: Fpr, pub f17: Fpr, pub f18: Fpr, pub f19: Fpr, pub f20: Fpr, pub f21: Fpr, pub f22: Fpr, pub f23: Fpr,
+    pub f24: Fpr, pub f25: Fpr, pub f26: Fpr, pub f27: Fpr, pub f28: Fpr, pub f29: Fpr, pub f30: Fpr, pub f31: Fpr,
+    pub hi: u64, pub lo: u64,
+    pub f_odd: *mut u32,
+    pub status_reg: u32,
+    pub mips3_float_mode: u8,
+}
+
+pub type RecompFunc = unsafe extern "C" fn(*mut u8, *mut RecompContext);
+
+extern "C" {
+    #[link_name = "get_function"]
+    fn get_function_c(vram: i32) -> RecompFunc;
+    #[link_name = "cop0_status_write"]
+    fn cop0_status_write_c(ctx: *mut RecompContext, value: u64);
+    #[link_name = "cop0_status_read"]
+    fn cop0_status_read_c(ctx: *mut RecompContext) -> u64;
+    #[link_name = "n64rs_cop0_read"]
+    fn n64rs_cop0_read_c(rdram: *mut u8, ctx: *mut RecompContext, reg: i32) -> u64;
+    #[link_name = "n64rs_cop0_write"]
+    fn n64rs_cop0_write_c(rdram: *mut u8, ctx: *mut RecompContext, reg: i32, value: u64);
+    #[link_name = "n64rs_tlb_op"]
+    fn n64rs_tlb_op_c(rdram: *mut u8, ctx: *mut RecompContext, op: i32);
+    #[link_name = "switch_error"]
+    fn switch_error_c(func: *const u8, vram: u32, jtbl: u32);
+    #[link_name = "do_break"]
+    fn do_break_c(vram: u32);
+    #[link_name = "recomp_syscall_handler"]
+    fn recomp_syscall_handler_c(rdram: *mut u8, ctx: *mut RecompContext, vram: i32);
+    #[link_name = "pause_self"]
+    fn pause_self_c(rdram: *mut u8);
+    fn fegetround() -> i32;
+    fn fesetround(round: i32) -> i32;
+}
+
+#[inline(always)] pub unsafe fn get_function(vram: i32) -> RecompFunc { get_function_c(vram) }
+#[inline(always)] pub unsafe fn cop0_status_write(ctx: *mut RecompContext, v: u64) { cop0_status_write_c(ctx, v) }
+#[inline(always)] pub unsafe fn cop0_status_read(ctx: *mut RecompContext) -> u64 { cop0_status_read_c(ctx) }
+#[inline(always)] pub unsafe fn n64rs_cop0_read(rdram: *mut u8, ctx: *mut RecompContext, reg: i32) -> u64 { n64rs_cop0_read_c(rdram, ctx, reg) }
+#[inline(always)] pub unsafe fn n64rs_cop0_write(rdram: *mut u8, ctx: *mut RecompContext, reg: i32, v: u64) { n64rs_cop0_write_c(rdram, ctx, reg, v) }
+#[inline(always)] pub unsafe fn n64rs_tlb_op(rdram: *mut u8, ctx: *mut RecompContext, op: i32) { n64rs_tlb_op_c(rdram, ctx, op) }
+#[inline(always)] pub unsafe fn switch_error(func: *const u8, vram: u32, jtbl: u32) { switch_error_c(func, vram, jtbl) }
+#[inline(always)] pub unsafe fn do_break(vram: u32) { do_break_c(vram) }
+#[inline(always)] pub unsafe fn recomp_syscall_handler(rdram: *mut u8, ctx: *mut RecompContext, vram: i32) { recomp_syscall_handler_c(rdram, ctx, vram) }
+#[inline(always)] pub unsafe fn pause_self(rdram: *mut u8) { pause_self_c(rdram) }
+
+// RDRAM is addressed like the C macros: (uint32_t)address + 0x80000000
+#[inline(always)] fn at(addr: u32) -> usize { addr.wrapping_add(0x8000_0000) as usize }
+#[inline(always)] pub unsafe fn load_w(rdram: *mut u8, a: u32) -> i32 { (rdram.add(at(a)) as *const i32).read_unaligned() }
+#[inline(always)] pub unsafe fn load_wu(rdram: *mut u8, a: u32) -> u32 { (rdram.add(at(a)) as *const u32).read_unaligned() }
+#[inline(always)] pub unsafe fn load_h(rdram: *mut u8, a: u32) -> i16 { (rdram.add(at(a)) as *const i16).read_unaligned() }
+#[inline(always)] pub unsafe fn load_hu(rdram: *mut u8, a: u32) -> u16 { (rdram.add(at(a)) as *const u16).read_unaligned() }
+#[inline(always)] pub unsafe fn load_b(rdram: *mut u8, a: u32) -> i8 { *(rdram.add(at(a)) as *const i8) }
+#[inline(always)] pub unsafe fn load_bu(rdram: *mut u8, a: u32) -> u8 { *rdram.add(at(a)) }
+#[inline(always)] pub unsafe fn store_w(rdram: *mut u8, a: u32, v: i32) { (rdram.add(at(a)) as *mut i32).write_unaligned(v) }
+#[inline(always)] pub unsafe fn store_h(rdram: *mut u8, a: u32, v: i16) { (rdram.add(at(a)) as *mut i16).write_unaligned(v) }
+#[inline(always)] pub unsafe fn store_b(rdram: *mut u8, a: u32, v: i8) { *(rdram.add(at(a)) as *mut i8) = v }
+
+#[inline(always)]
+pub unsafe fn load_doubleword(rdram: *mut u8, reg: u64, offset: u64) -> u64 {
+    let lo = load_w(rdram, reg.wrapping_add(offset).wrapping_add(4) as u32) as u32 as u64;
+    let hi = load_w(rdram, reg.wrapping_add(offset) as u32) as u32 as u64;
+    lo | (hi << 32)
+}
+#[inline(always)]
+pub unsafe fn sd(rdram: *mut u8, val: u64, offset: u64, reg: u64) {
+    store_w(rdram, reg.wrapping_add(offset).wrapping_add(4) as u32, val as u32 as i32);
+    store_w(rdram, reg.wrapping_add(offset) as u32, (val >> 32) as u32 as i32);
+}
+
+pub unsafe fn do_lwl(rdram: *mut u8, initial: u64, offset: u64, reg: u64) -> u64 {
+    let address = offset.wrapping_add(reg);
+    let loaded = load_w(rdram, (address & !3) as u32) as u32;
+    let mis = (address & 3) as u32;
+    let masked = initial & (!(0xFFFF_FFFFu32.wrapping_shl(mis * 8)) as u64);
+    let loaded = loaded.wrapping_shl(mis * 8);
+    ((masked as u32 | loaded) as i32) as u64
+}
+pub unsafe fn do_lwr(rdram: *mut u8, initial: u64, offset: u64, reg: u64) -> u64 {
+    let address = offset.wrapping_add(reg);
+    let loaded = load_w(rdram, (address & !3) as u32) as u32;
+    let mis = (address & 3) as u32;
+    let masked = initial & (!(0xFFFF_FFFFu32.wrapping_shr(24 - mis * 8)) as u64);
+    let loaded = loaded.wrapping_shr(24 - mis * 8);
+    ((masked as u32 | loaded) as i32) as u64
+}
+pub unsafe fn do_swl(rdram: *mut u8, offset: u64, reg: u64, val: u64) {
+    let address = offset.wrapping_add(reg);
+    let wa = (address & !3) as u32;
+    let initial = load_w(rdram, wa) as u32;
+    let mis = (address & 3) as u32;
+    let masked = initial & !(0xFFFF_FFFFu32.wrapping_shr(mis * 8));
+    let shifted = (val as u32).wrapping_shr(mis * 8);
+    store_w(rdram, wa, (masked | shifted) as i32);
+}
+pub unsafe fn do_swr(rdram: *mut u8, offset: u64, reg: u64, val: u64) {
+    let address = offset.wrapping_add(reg);
+    let wa = (address & !3) as u32;
+    let initial = load_w(rdram, wa) as u32;
+    let mis = (address & 3) as u32;
+    let masked = initial & !(0xFFFF_FFFFu32.wrapping_shl(24 - mis * 8));
+    let shifted = (val as u32).wrapping_shl(24 - mis * 8);
+    store_w(rdram, wa, (masked | shifted) as i32);
+}
+pub unsafe fn do_ldl(rdram: *mut u8, initial: u64, offset: u64, reg: u64) -> u64 {
+    let address = offset.wrapping_add(reg);
+    let loaded = load_doubleword(rdram, 0, address & !7);
+    let mis = (address & 7) as u32;
+    let masked = initial & !(u64::MAX.wrapping_shl(mis * 8));
+    masked | loaded.wrapping_shl(mis * 8)
+}
+pub unsafe fn do_ldr(rdram: *mut u8, initial: u64, offset: u64, reg: u64) -> u64 {
+    let address = offset.wrapping_add(reg);
+    let loaded = load_doubleword(rdram, 0, address & !7);
+    let mis = (address & 7) as u32;
+    let masked = initial & !(u64::MAX.wrapping_shr(56 - mis * 8));
+    masked | loaded.wrapping_shr(56 - mis * 8)
+}
+pub unsafe fn do_sdl(rdram: *mut u8, offset: u64, reg: u64, val: u64) {
+    let address = offset.wrapping_add(reg);
+    let da = address & !7;
+    let initial = load_doubleword(rdram, 0, da);
+    let mis = (address & 7) as u32;
+    let ret = (initial & !(u64::MAX.wrapping_shr(mis * 8))) | val.wrapping_shr(mis * 8);
+    sd(rdram, ret, 0, da);
+}
+pub unsafe fn do_sdr(rdram: *mut u8, offset: u64, reg: u64, val: u64) {
+    let address = offset.wrapping_add(reg);
+    let da = address & !7;
+    let initial = load_doubleword(rdram, 0, da);
+    let mis = (address & 7) as u32;
+    let ret = (initial & !(u64::MAX.wrapping_shl(56 - mis * 8))) | val.wrapping_shl(56 - mis * 8);
+    sd(rdram, ret, 0, da);
+}
+
+#[inline(always)] pub fn dmult(a: i64, b: i64, lo: &mut u64, hi: &mut u64) { let r = (a as i128) * (b as i128); *hi = (r >> 64) as u64; *lo = r as u64; }
+#[inline(always)] pub fn dmultu(a: u64, b: u64, lo: &mut u64, hi: &mut u64) { let r = (a as u128) * (b as u128); *hi = (r >> 64) as u64; *lo = r as u64; }
+#[inline(always)] pub fn ddiv(a: i64, b: i64, q: &mut u64, r: &mut u64) {
+    if b == 0 { return; }
+    let overflow = a == i64::MIN && b == -1;
+    *q = if overflow { a as u64 } else { (a / b) as u64 };
+    *r = if overflow { 0 } else { (a % b) as u64 };
+}
+#[inline(always)] pub fn ddivu(a: u64, b: u64, q: &mut u64, r: &mut u64) { if b == 0 { return; } *q = a / b; *r = a % b; }
+
+// float -> int the way x86 does it: out of range and NaN give the lowest value
+#[inline(always)] pub fn f2i32(v: f64) -> i32 { if v.is_nan() || v >= 2147483648.0 || v < -2147483648.0 { i32::MIN } else { v as i32 } }
+#[inline(always)] pub fn f2i64(v: f64) -> i64 { if v.is_nan() || v >= 9223372036854775808.0 || v < -9223372036854775808.0 { i64::MIN } else { v as i64 } }
+
+// rounding-mode aware conversions (the game's cop1 rounding mode)
+const FE_TONEAREST: i32 = 0x0000;
+const FE_UPWARD: i32 = 0x0100;
+const FE_DOWNWARD: i32 = 0x0200;
+const FE_TOWARDZERO: i32 = 0x0300;
+#[inline(always)] fn round_mode(v: f64) -> f64 {
+    match unsafe { fegetround() } {
+        FE_TOWARDZERO => v.trunc(),
+        FE_UPWARD => v.ceil(),
+        FE_DOWNWARD => v.floor(),
+        _ => v.round_ties_even(),
+    }
+}
+#[inline(always)] pub fn cvt_w(v: f64) -> i32 { f2i32(round_mode(v)) }
+#[inline(always)] pub fn cvt_l(v: f64) -> i64 { f2i64(round_mode(v)) }
+pub fn get_cop1_cs() -> u32 {
+    match unsafe { fegetround() } { FE_TOWARDZERO => 1, FE_UPWARD => 2, FE_DOWNWARD => 3, _ => 0 }
+}
+pub fn set_cop1_cs(val: u32) {
+    let r = match val & 3 { 1 => FE_TOWARDZERO, 2 => FE_UPWARD, 3 => FE_DOWNWARD, _ => FE_TONEAREST };
+    unsafe { fesetround(r); }
+}
+
+#[inline(always)] pub fn ceilf(v: f32) -> f32 { v.ceil() }
+#[inline(always)] pub fn floorf(v: f32) -> f32 { v.floor() }
+#[inline(always)] pub fn sqrtf(v: f32) -> f32 { v.sqrt() }
+#[inline(always)] pub fn fabsf(v: f32) -> f32 { v.abs() }
+#[inline(always)] pub fn truncf(v: f32) -> f32 { v.trunc() }
+#[inline(always)] pub fn roundf(v: f32) -> f32 { v.round() }
+#[inline(always)] pub fn ceil_d(v: f64) -> f64 { v.ceil() }
+#[inline(always)] pub fn floor_d(v: f64) -> f64 { v.floor() }
+#[inline(always)] pub fn sqrt_d(v: f64) -> f64 { v.sqrt() }
+#[inline(always)] pub fn fabs_d(v: f64) -> f64 { v.abs() }
+#[inline(always)] pub fn trunc_d(v: f64) -> f64 { v.trunc() }
+#[inline(always)] pub fn round_d(v: f64) -> f64 { v.round() }
