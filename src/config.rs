@@ -251,12 +251,7 @@ impl ToolStatus {
         let git = which("git");
         let cargo = find_cargo();
         let ghidra = find_ghidra(cfg);
-        let m2c_dir = cfg.tools_dir.join("m2c");
-        let m2c = if m2c_dir.join("m2c.py").is_file() || m2c_dir.join("src").is_dir() {
-            Some(m2c_dir)
-        } else {
-            None
-        };
+        let m2c = find_m2c_dir(cfg);
         let appimagetool = find_appimagetool(cfg);
         let runtime_ready = cfg
             .runtime_root
@@ -320,6 +315,23 @@ pub fn find_python312(cfg: &AppConfig) -> Option<PathBuf> {
     None
 }
 
+/// Tools shipped inside the AppImage (usr/lib/n64-recomp-studio/tools), if any.
+pub fn bundled_tools_dir() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let dir = exe.parent()?.parent()?.join("lib").join("n64-recomp-studio").join("tools");
+    if dir.is_dir() { Some(dir) } else { None }
+}
+
+/// m2c: the user's Tools/m2c first, then the bundled copy.
+pub fn find_m2c_dir(cfg: &AppConfig) -> Option<PathBuf> {
+    let mut dirs = vec![cfg.tools_dir.join("m2c")];
+    if let Some(b) = bundled_tools_dir() {
+        dirs.push(b.join("m2c"));
+    }
+    dirs.into_iter()
+        .find(|d| d.join("m2c.py").is_file() || d.join("src").is_dir())
+}
+
 pub fn find_n64recomp(cfg: &AppConfig) -> Option<PathBuf> {
     let bin = if cfg!(windows) { "N64Recomp.exe" } else { "N64Recomp" };
     let candidates = [
@@ -329,6 +341,12 @@ pub fn find_n64recomp(cfg: &AppConfig) -> Option<PathBuf> {
         cfg.build_root.join("N64Recomp").join("build").join(bin),
     ];
     for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    if let Some(b) = bundled_tools_dir() {
+        let c = b.join("N64Recomp").join(bin);
         if c.is_file() {
             return Some(c);
         }
@@ -345,6 +363,12 @@ pub fn find_rsprecomp(cfg: &AppConfig) -> Option<PathBuf> {
         cfg.build_root.join("N64Recomp").join("build").join(bin),
     ];
     for c in candidates {
+        if c.is_file() {
+            return Some(c);
+        }
+    }
+    if let Some(b) = bundled_tools_dir() {
+        let c = b.join("N64Recomp").join(bin);
         if c.is_file() {
             return Some(c);
         }

@@ -31,6 +31,38 @@ cp "$ICON" "$APPDIR/${APP_ID}.png"
 cp "$ICON" "$APPDIR/usr/share/icons/hicolor/512x512/apps/${APP_ID}.png"
 ln -sf "${APP_ID}.png" "$APPDIR/.DirIcon"
 
+# Bundled tools (optional): N64Recomp/RSPRecomp binaries (MIT) and m2c (GPL-3.0).
+# Source: TOOLS_DIR (default ../Tools). Skipped with a warning if missing.
+TOOLS_SRC="${TOOLS_DIR:-$ROOT_DIR/../Tools}"
+BT="$APPDIR/usr/lib/$APP_ID/tools"
+mkdir -p "$BT"
+if [[ -x "$TOOLS_SRC/N64Recomp/build/N64Recomp" ]]; then
+  mkdir -p "$BT/N64Recomp"
+  cp "$TOOLS_SRC/N64Recomp/build/N64Recomp" "$TOOLS_SRC/N64Recomp/build/RSPRecomp" "$BT/N64Recomp/"
+  strip "$BT/N64Recomp/"* 2>/dev/null || true
+  cp "$TOOLS_SRC/N64Recomp/LICENSE" "$BT/N64Recomp/LICENSE"
+  mkdir -p "$BT/N64Recomp/licenses"
+  for d in "$TOOLS_SRC/N64Recomp/lib/"*/; do
+    n=$(basename "$d"); f=$(ls "$d" | grep -i -m1 '^licen\|^copying' || true)
+    [[ -n "$f" ]] && cp "$d/$f" "$BT/N64Recomp/licenses/$n-$f"
+  done
+  if git -C "$TOOLS_SRC/N64Recomp" rev-parse >/dev/null 2>&1; then
+    git -C "$TOOLS_SRC/N64Recomp" rev-parse HEAD > "$BT/N64Recomp/UPSTREAM_COMMIT"
+    git -C "$TOOLS_SRC/N64Recomp" diff --ignore-cr-at-eol -- src include > "$BT/N64Recomp/studio-changes.patch" || true
+  fi
+  echo "  bundled N64Recomp + RSPRecomp"
+else
+  echo "  WARNING: N64Recomp not found in $TOOLS_SRC, not bundled"
+fi
+if [[ -f "$TOOLS_SRC/m2c/m2c.py" ]]; then
+  mkdir -p "$BT/m2c"
+  (cd "$TOOLS_SRC/m2c" && tar --exclude=.git --exclude=tests --exclude=__pycache__ --exclude=.mypy_cache -cf - .) | tar -xf - -C "$BT/m2c"
+  echo "  bundled m2c"
+else
+  echo "  WARNING: m2c not found in $TOOLS_SRC, not bundled"
+fi
+cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$BT/" 2>/dev/null || true
+
 echo "[3/4] Writing the .desktop entry and AppRun..."
 cat > "$APPDIR/${APP_ID}.desktop" << 'DESK'
 [Desktop Entry]

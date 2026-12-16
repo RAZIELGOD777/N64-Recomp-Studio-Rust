@@ -399,10 +399,8 @@ pub fn m2c_decompile_one(
         .python
         .as_ref()
         .ok_or_else(|| "Python not found. Run Setup Tools.".to_string())?;
-    let m2c_dir = cfg.tools_dir.join("m2c");
-    if !m2c_dir.is_dir() {
-        return Err("m2c not found in Tools/m2c.".into());
-    }
+    let m2c_dir = crate::config::find_m2c_dir(cfg)
+        .ok_or_else(|| "m2c not found (Tools/m2c or bundled).".to_string())?;
     let raw_asm = read_func_asm(entry);
     let prepared = prepare_m2c_asm(project_dir, &raw_asm);
     let tmp_dir = project_dir.join("decomp").join("_tmp");

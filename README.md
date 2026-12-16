@@ -19,8 +19,18 @@ chmod +x N64RecompStudio-x86_64.AppImage
 ./N64RecompStudio-x86_64.AppImage
 ```
 The studio looks for a `Projects/` and `Tools/` folder next to the AppImage
-(or set `N64RS_STUDIO_ROOT`). External tools (N64Recomp, RT64, Ghidra, m2c, a C/C++ toolchain)
-are not bundled.
+(or set `N64RS_STUDIO_ROOT`).
+
+**Bundled in the AppImage:** N64Recomp + RSPRecomp and m2c (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+Copies in your own `Tools/` folder take priority.
+
+**You still need** (not bundled):
+- A C/C++ toolchain, CMake, Ninja, Python 3 and git, e.g. Arch: `sudo pacman -S clang cmake ninja python git`,
+  Debian/Ubuntu: `sudo apt install clang cmake ninja-build python3 python3-venv git`
+- Optional: [Ghidra](https://github.com/NationalSecurityAgency/ghidra/releases) (for the Ghidra decompiler) and
+  Rust/cargo (for the "Rewrite in Rust" step)
+
+Press **Setup Tools** in the studio to install splat and fetch the RT64 runtime.
 
 ## Build from source
 ```sh
