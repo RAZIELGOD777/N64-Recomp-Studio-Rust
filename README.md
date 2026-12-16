@@ -10,6 +10,8 @@ This is the Rust rewrite of [N64-Recomp-Studio](https://github.com/RAZIELGOD777/
 - Import a ROM, then run the pipeline step by step or with one click: analyse, recompile (N64Recomp), RSP microcode, build, play
 - Decompiler view: disassembly, recompiled C and decompiled C (Ghidra / m2c) side by side
 - Optional translation of the generated C to C++17 or to a Rust crate
+- **Mods tab**: create a mod for a recompiled game, build it into an `.nrm` file, install it into the PC build
+  and play; merge two mods or compile a mod to C (RecompModTool, RecompModMerger, OfflineModRecomp)
 - Project history, troubleshooting hints, tool status
 
 ## Download
@@ -21,16 +23,29 @@ chmod +x N64RecompStudio-x86_64.AppImage
 The studio looks for a `Projects/` and `Tools/` folder next to the AppImage
 (or set `N64RS_STUDIO_ROOT`).
 
-**Bundled in the AppImage:** N64Recomp + RSPRecomp and m2c (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+**Bundled in the AppImage:** N64Recomp, RSPRecomp, the mod tools (RecompModTool, OfflineModRecomp, RecompModMerger) and m2c (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 Copies in your own `Tools/` folder take priority.
 
 **You still need** (not bundled):
 - A C/C++ toolchain, CMake, Ninja, Python 3 and git, e.g. Arch: `sudo pacman -S clang cmake ninja python git`,
   Debian/Ubuntu: `sudo apt install clang cmake ninja-build python3 python3-venv git`
+- For mods: clang and lld (`sudo pacman -S clang lld` / `sudo apt install clang lld`)
 - Optional: [Ghidra](https://github.com/NationalSecurityAgency/ghidra/releases) (for the Ghidra decompiler) and
   Rust/cargo (for the "Rewrite in Rust" step)
 
 In the studio, press **Setup Tools** (installs splat into a Python venv) and **Runtime Base** (fetches and builds the N64ModernRuntime + RT64 runtime used for native builds).
+
+## Making mods
+1. Recompile and build a game (Pipeline tab), then open the **Mods** tab.
+2. Type a name and press **Create mod**. The studio makes `Projects/<game>/mods/<id>/` with `mod.toml`,
+   `src/mod_main.c` and `include/game_funcs.h` (every game function by its studio name).
+3. Edit `src/mod_main.c`:
+   - `RECOMP_PATCH void func_80001234(void) { ... }` replaces a game function.
+   - `RECOMP_HOOK("func_80001234") void my_hook(void) { ... }` runs your code when a game function starts.
+4. **Build mod**, then **Install into game**, then **Play**. Installed mods go to the build's `userdata/mods/`.
+
+The same steps work from the command line:
+`n64-recomp-studio --mod <create|build|install|remove|to-c|merge> <project_dir> <mod> [mod2]`.
 
 ## Build from source
 ```sh

@@ -39,6 +39,9 @@ mkdir -p "$BT"
 if [[ -x "$TOOLS_SRC/N64Recomp/build/N64Recomp" ]]; then
   mkdir -p "$BT/N64Recomp"
   cp "$TOOLS_SRC/N64Recomp/build/N64Recomp" "$TOOLS_SRC/N64Recomp/build/RSPRecomp" "$BT/N64Recomp/"
+  for t in RecompModTool OfflineModRecomp RecompModMerger; do
+    [[ -x "$TOOLS_SRC/N64Recomp/build/$t" ]] && cp "$TOOLS_SRC/N64Recomp/build/$t" "$BT/N64Recomp/" || echo "  WARNING: $t not built, not bundled"
+  done
   strip "$BT/N64Recomp/"* 2>/dev/null || true
   cp "$TOOLS_SRC/N64Recomp/LICENSE" "$BT/N64Recomp/LICENSE"
   mkdir -p "$BT/N64Recomp/licenses"
@@ -50,7 +53,7 @@ if [[ -x "$TOOLS_SRC/N64Recomp/build/N64Recomp" ]]; then
     git -C "$TOOLS_SRC/N64Recomp" rev-parse HEAD > "$BT/N64Recomp/UPSTREAM_COMMIT"
     git -C "$TOOLS_SRC/N64Recomp" diff --ignore-cr-at-eol -- src include > "$BT/N64Recomp/studio-changes.patch" || true
   fi
-  echo "  bundled N64Recomp + RSPRecomp"
+  echo "  bundled N64Recomp, RSPRecomp and mod tools"
 else
   echo "  WARNING: N64Recomp not found in $TOOLS_SRC, not bundled"
 fi

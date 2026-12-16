@@ -2,7 +2,7 @@
 
 The AppImage contains, under `usr/lib/n64-recomp-studio/tools/`:
 
-## N64Recomp / RSPRecomp — MIT
+## N64Recomp / RSPRecomp / RecompModTool / OfflineModRecomp / RecompModMerger — MIT
 https://github.com/N64Recomp/N64Recomp — Copyright (c) Mr-Wiseguy and contributors.
 Built from upstream with small local changes (see `N64Recomp/studio-changes.patch`
 and `N64Recomp/UPSTREAM_COMMIT`). Licence: `N64Recomp/LICENSE`.

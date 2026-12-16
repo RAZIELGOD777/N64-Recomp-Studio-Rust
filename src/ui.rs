@@ -1,5 +1,6 @@
 use crate::config::{AppConfig, JobCtx, JobFinished, LogEvent, LogKind, ToolStatus};
 use crate::ghidra::{ghidra_decompile_one, m2c_decompile_one};
+use crate::mods::{self, ModInfo};
 use crate::pipeline::dispatch_step;
 use crate::project::{
     find_decomp, func_index, import_rom, list_projects, load_job_history, read_func_asm,
@@ -47,6 +48,7 @@ const RAINBOW: [Color32; 5] = [N_RED, N_YELLOW, N_GREEN, N_BLUE, N_PINK];
 enum Tab {
     Pipeline,
     Decompiler,
+    Mods,
     History,
     Settings,
 }
@@ -80,6 +82,15 @@ pub struct N64StudioApp {
     active_ctx: Option<JobCtx>,
     history: Vec<JobRecord>,
     status_banner: String,
+
+    // Mods tab
+    mods: Vec<ModInfo>,
+    mods_for: Option<PathBuf>,
+    mods_dirty: bool,
+    selected_mod: Option<String>,
+    new_mod_name: String,
+    new_mod_author: String,
+    merge_with: Option<String>,
 }
 
 impl N64StudioApp {
@@ -122,6 +133,13 @@ impl N64StudioApp {
             active_ctx: None,
             history,
             status_banner: String::new(),
+            mods: Vec::new(),
+            mods_for: None,
+            mods_dirty: true,
+            selected_mod: None,
+            new_mod_name: String::new(),
+            new_mod_author: String::new(),
+            merge_with: None,
         };
         app.refresh_funcs();
         app
@@ -314,6 +332,7 @@ impl N64StudioApp {
             if done.step == "setup-tools" || done.step == "runtime-base" {
                 self.tools = ToolStatus::detect(&self.cfg);
             }
+            self.mods_dirty = true;
             self.refresh_projects();
             if let Some(idx) = self.selected_func {
                 self.select_func(idx);
@@ -326,6 +345,14 @@ impl eframe::App for N64StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background();
         snap_tick(ctx, &mut self.tab);
+        if ctx.cumulative_pass_nr() == 0 {
+            if let Ok(want) = std::env::var("N64_SNAP_PROJECT") {
+                if let Some(p) = self.projects.iter().find(|p| p.id.contains(&want)) {
+                    self.selected_id = Some(p.id.clone());
+                    self.refresh_funcs();
+                }
+            }
+        }
         if self.busy_step.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
@@ -586,6 +613,8 @@ impl eframe::App for N64StudioApp {
                             } else {
                                 Some(format!("{}", self.history.len()))
                             };
+                            let mods_n = (!self.mods.is_empty()).then(|| self.mods.len().to_string());
+                            tab_button(ui, &mut self.tab, Tab::Mods, "Mods", mods_n.as_deref());
                             tab_button(ui, &mut self.tab, Tab::History, "Run history", hist_n.as_deref());
                             tab_button(ui, &mut self.tab, Tab::Settings, "Settings", None);
 
@@ -600,6 +629,7 @@ impl eframe::App for N64StudioApp {
                 match self.tab {
                     Tab::Pipeline => self.render_pipeline_tab(ui),
                     Tab::Decompiler => self.render_decompiler_tab(ui),
+                    Tab::Mods => self.render_mods_tab(ui),
                     Tab::History => self.render_history_tab(ui),
                     Tab::Settings => self.render_settings_tab(ui),
                 }
@@ -1169,6 +1199,277 @@ impl N64StudioApp {
         }
     }
 
+    fn refresh_mods(&mut self) {
+        let dir = self.selected_project().map(|p| p.dir.clone());
+        if !self.mods_dirty && self.mods_for == dir {
+            return;
+        }
+        self.mods_dirty = false;
+        self.mods = dir.as_deref().map(|d| mods::list_mods(&self.cfg, d)).unwrap_or_default();
+        if self.mods_for != dir {
+            self.selected_mod = None;
+            self.merge_with = None;
+        }
+        self.mods_for = dir;
+        if self.selected_mod.as_ref().map_or(true, |id| !self.mods.iter().any(|m| &m.id == id)) {
+            self.selected_mod = self.mods.first().map(|m| m.id.clone());
+        }
+    }
+
+    /// Run a mod job on a worker thread (shares the console/history with pipeline steps).
+    fn spawn_mod_job<F>(&mut self, label: &str, f: F)
+    where
+        F: FnOnce(&JobCtx, &AppConfig, &ToolStatus, &std::path::Path) -> Result<String, String> + Send + 'static,
+    {
+        if self.busy_step.is_some() {
+            return;
+        }
+        let Some(proj_dir) = self.selected_project().map(|p| p.dir.clone()) else { return };
+        let title = self.selected_project().map(|p| p.title.clone()).unwrap_or_default();
+        let cfg = self.cfg.clone();
+        let tools = self.tools.clone();
+        let ctx = JobCtx::new(self.log_tx.clone());
+        self.active_ctx = Some(ctx.clone());
+        self.busy_step = Some(label.to_string());
+        self.last_job_ok = None;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.history.push(JobRecord {
+            id: format!("job_{}", now),
+            kind: label.to_string(),
+            project: title,
+            status: "running".into(),
+            started_at: now,
+            finished_at: None,
+            summary: String::new(),
+        });
+        self.logs.push(LogEvent { kind: LogKind::Ui, text: format!("▶ Running: {}", label) });
+        let done_tx = self.done_tx.clone();
+        let step = label.to_string();
+        std::thread::spawn(move || {
+            let res = f(&ctx, &cfg, &tools, &proj_dir);
+            let (ok, summary) = match res {
+                Ok(m) => {
+                    ctx.log(LogKind::Info, m.clone());
+                    (true, m)
+                }
+                Err(e) => {
+                    ctx.log(LogKind::Error, format!("ERROR: {}", e));
+                    (false, e)
+                }
+            };
+            let _ = done_tx.send(JobFinished { step, ok, summary });
+        });
+    }
+
+    fn render_mods_tab(&mut self, ui: &mut egui::Ui) {
+        self.refresh_mods();
+        let Some(proj) = self.selected_project().cloned() else {
+            ui.add_space(30.0);
+            ui.vertical_centered(|ui| ui.label(RichText::new("Pick a game on the left to make mods for it.").color(MUTED)));
+            return;
+        };
+        let busy = self.busy_step.is_some();
+        let avail_w = ui.available_width();
+        let left_w = (avail_w * 0.34).clamp(240.0, 360.0);
+        ui.horizontal_top(|ui| {
+            // === LEFT: mod list + new mod ===
+            ui.vertical(|ui| {
+                egui::Frame::NONE
+                    .fill(PANEL)
+                    .stroke(Stroke::new(1.0_f32, LINE))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(left_w);
+                        ui.set_max_width(left_w);
+                        ui.set_min_height(ui.available_height() - 4.0);
+                        section_header(ui, "NEW MOD");
+                        ui.add(egui::TextEdit::singleline(&mut self.new_mod_name).hint_text("Mod name").desired_width(f32::INFINITY));
+                        ui.add(egui::TextEdit::singleline(&mut self.new_mod_author).hint_text("Author (optional)").desired_width(f32::INFINITY));
+                        ui.add_space(4.0);
+                        let can_make = !busy && !self.new_mod_name.trim().is_empty() && proj.status.has_recomp;
+                        if styled_small_btn(ui, "+ Create mod", can_make).clicked() {
+                            match mods::create_mod(&proj.dir, &self.new_mod_name, &self.new_mod_author) {
+                                Ok(dir) => {
+                                    self.logs.push(LogEvent { kind: LogKind::Info, text: format!("Created mod in {}", dir.display()) });
+                                    self.status_banner = format!("Mod created: {}", dir.display());
+                                    self.selected_mod = dir.file_name().map(|n| n.to_string_lossy().to_string());
+                                    self.new_mod_name.clear();
+                                    self.mods_dirty = true;
+                                }
+                                Err(e) => {
+                                    self.logs.push(LogEvent { kind: LogKind::Error, text: format!("ERROR: {}", e) });
+                                    self.status_banner = e;
+                                }
+                            }
+                        }
+                        if !proj.status.has_recomp {
+                            ui.add(egui::Label::new(RichText::new("Recompile the game first (Pipeline step 5).").size(11.5).color(WARN)).wrap());
+                        }
+                        ui.add_space(12.0);
+                        section_header(ui, "MODS FOR THIS GAME");
+                        if self.mods.is_empty() {
+                            ui.label(RichText::new("No mods yet.").color(DIM));
+                        }
+                        egui::ScrollArea::vertical().id_salt("mods_list").max_height(ui.available_height() - 8.0).show(ui, |ui| {
+                            for m in self.mods.clone() {
+                                let sel = self.selected_mod.as_deref() == Some(m.id.as_str());
+                                let fill = if sel { PANEL2 } else { PANEL };
+                                let resp = egui::Frame::NONE
+                                    .fill(fill)
+                                    .stroke(Stroke::new(1.0_f32, if sel { ACCENT } else { LINE }))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new(&m.display_name).strong().color(TEXT));
+                                            ui.label(RichText::new(&m.version).size(11.0).color(DIM));
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            if m.installed {
+                                                status_badge(ui, "installed", OK);
+                                            } else if m.nrm.is_some() {
+                                                status_badge(ui, "built", ACCENT);
+                                            } else {
+                                                status_badge(ui, "source", WARN);
+                                            }
+                                        });
+                                    })
+                                    .response
+                                    .interact(egui::Sense::click());
+                                if resp.clicked() {
+                                    self.selected_mod = Some(m.id.clone());
+                                }
+                                ui.add_space(4.0);
+                            }
+                        });
+                    });
+            });
+
+            // === RIGHT: selected mod ===
+            ui.vertical(|ui| {
+                egui::Frame::NONE
+                    .fill(BG)
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        let Some(m) = self.selected_mod.clone().and_then(|id| self.mods.iter().find(|m| m.id == id).cloned()) else {
+                            section_header(ui, "MODS");
+                            ui.add(egui::Label::new(RichText::new(
+                                "Mods change a recompiled game without touching its code: replace game functions, \
+                                 or run your own code when a game function starts. Create one on the left, edit its \
+                                 C file, then Build and Install it into the PC build.").color(MUTED)).wrap());
+                            return;
+                        };
+                        section_header(ui, &format!("{}  ({})", m.display_name, m.id));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Folder:").color(MUTED));
+                            ui.label(RichText::new(m.dir.display().to_string()).monospace().size(12.0).color(TEXT));
+                        });
+                        if let Some(n) = &m.nrm {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Mod file:").color(MUTED));
+                                ui.label(RichText::new(n.display().to_string()).monospace().size(12.0).color(TEXT));
+                            });
+                        }
+                        ui.add_space(8.0);
+                        let has_src = m.dir.join("src").is_dir();
+                        let built = m.nrm.is_some();
+                        let has_exe = proj.status.has_exe;
+                        ui.horizontal_wrapped(|ui| {
+                            if styled_small_btn(ui, "Open folder", true).clicked() {
+                                open_folder(&m.dir);
+                            }
+                            if styled_small_btn(ui, "Edit mod_main.c", has_src).clicked() {
+                                let f = m.dir.join("src").join("mod_main.c");
+                                open_folder(&f);
+                            }
+                            let dir = m.dir.clone();
+                            if styled_small_btn(ui, "Build mod", !busy && has_src).clicked() {
+                                self.spawn_mod_job(&format!("mod-build:{}", m.id), move |ctx, cfg, tools, p| {
+                                    mods::build_mod(ctx, cfg, tools, p, &dir)
+                                });
+                            }
+                            let dir = m.dir.clone();
+                            if styled_small_btn(ui, "Install into game", !busy && built && has_exe).clicked() {
+                                self.spawn_mod_job(&format!("mod-install:{}", m.id), move |ctx, cfg, _, p| {
+                                    mods::install_mod(ctx, cfg, p, &dir)
+                                });
+                            }
+                            let dir = m.dir.clone();
+                            if styled_small_btn(ui, "Remove from game", !busy && m.installed).clicked() {
+                                self.spawn_mod_job(&format!("mod-remove:{}", m.id), move |_, cfg, _, p| {
+                                    mods::uninstall_mod(cfg, p, &dir)
+                                });
+                            }
+                            if styled_small_btn(ui, "▶ Play", !busy && has_exe).clicked() {
+                                self.spawn_step("play");
+                            }
+                        });
+                        if !has_exe {
+                            ui.add(egui::Label::new(RichText::new("Build the PC game (Pipeline step 10) to install and test mods.").size(11.5).color(WARN)).wrap());
+                        }
+                        ui.add_space(10.0);
+                        section_header(ui, "ADVANCED");
+                        let dir = m.dir.clone();
+                        if trouble_row(ui, "Compile to C", "OfflineModRecomp: turn the built mod into C source (to ship it as native code)", N_BLUE, !busy && built) {
+                            self.spawn_mod_job(&format!("mod-offline:{}", m.id), move |ctx, cfg, _, p| {
+                                mods::offline_compile(ctx, cfg, p, &dir)
+                            });
+                        }
+                        let others: Vec<ModInfo> = self.mods.iter().filter(|o| o.id != m.id && o.nrm.is_some()).cloned().collect();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("Merge with:").color(MUTED));
+                            let cur = self.merge_with.clone().filter(|id| others.iter().any(|o| &o.id == id));
+                            egui::ComboBox::from_id_salt("merge_with")
+                                .selected_text(cur.clone().unwrap_or_else(|| "(pick a built mod)".into()))
+                                .show_ui(ui, |ui| {
+                                    for o in &others {
+                                        ui.selectable_value(&mut self.merge_with, Some(o.id.clone()), &o.display_name);
+                                    }
+                                });
+                            let other_dir = cur.and_then(|id| others.iter().find(|o| o.id == id).map(|o| o.dir.clone()));
+                            let a = m.dir.clone();
+                            if styled_small_btn(ui, "Merge", !busy && built && other_dir.is_some()).clicked() {
+                                let b = other_dir.unwrap();
+                                self.spawn_mod_job(&format!("mod-merge:{}", m.id), move |ctx, cfg, _, p| {
+                                    mods::merge_mods(ctx, cfg, p, &a, &b)
+                                });
+                            }
+                        });
+                        ui.add(egui::Label::new(RichText::new("RecompModMerger: combine two built mods into one new mod.").size(11.5).color(DIM)).wrap());
+
+                        ui.add_space(10.0);
+                        section_header(ui, "CONSOLE");
+                        egui::Frame::NONE
+                            .fill(CODE_BG)
+                            .stroke(Stroke::new(1.0_f32, LINE))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt("mods_console")
+                                    .stick_to_bottom(true)
+                                    .auto_shrink([false, false])
+                                    .max_height((ui.available_height() - 10.0).max(120.0))
+                                    .show(ui, |ui| {
+                                        let start = self.logs.len().saturating_sub(300);
+                                        for ev in &self.logs[start..] {
+                                            let col = match ev.kind {
+                                                LogKind::Ui => Color32::from_rgb(111, 214, 255),
+                                                LogKind::Info => OK,
+                                                LogKind::Stderr | LogKind::Error => Color32::from_rgb(255, 154, 169),
+                                                LogKind::Stdout => TEXT,
+                                            };
+                                            ui.add(egui::Label::new(RichText::new(&ev.text).monospace().size(12.0).color(col)).wrap());
+                                        }
+                                    });
+                            });
+                    });
+            });
+        });
+    }
+
     fn render_history_tab(&self, ui: &mut egui::Ui) {
         egui::Frame::NONE
             .fill(BG)
@@ -1644,6 +1945,7 @@ fn snap_tick(ctx: &egui::Context, tab: &mut Tab) {
         *tab = match std::env::var("N64_SNAP_TAB").unwrap_or_default().as_str() {
             "decompiler" => Tab::Decompiler,
             "history" => Tab::History,
+            "mods" => Tab::Mods,
             "settings" => Tab::Settings,
             _ => Tab::Pipeline,
         };
