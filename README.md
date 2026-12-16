@@ -30,7 +30,7 @@ Copies in your own `Tools/` folder take priority.
 - Optional: [Ghidra](https://github.com/NationalSecurityAgency/ghidra/releases) (for the Ghidra decompiler) and
   Rust/cargo (for the "Rewrite in Rust" step)
 
-Press **Setup Tools** in the studio to install splat and fetch the RT64 runtime.
+In the studio, press **Setup Tools** (installs splat into a Python venv) and **Runtime Base** (fetches and builds the N64ModernRuntime + RT64 runtime used for native builds).
 
 ## Build from source
 ```sh
