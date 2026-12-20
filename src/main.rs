@@ -1,4 +1,6 @@
 #![allow(dead_code)]
+#![cfg_attr(windows, windows_subsystem = "windows")]
+mod plat;
 mod appimage;
 mod c2cpp;
 mod c2rs;
@@ -18,6 +20,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 fn main() -> eframe::Result<()> {
+    plat::attach_console();
     let args: Vec<String> = std::env::args().collect();
 
     // CLI mode: --import <rom.z64|.v64|.n64>

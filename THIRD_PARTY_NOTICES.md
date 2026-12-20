@@ -15,3 +15,7 @@ Shipped as unmodified Python source (tests removed), licence in `m2c/LICENSE`.
 Needs Python 3 on the system.
 
 Tools in your own `Tools/` folder take priority over the bundled copies.
+
+## libultra signatures (n64sym)
+
+`support/sigs/libultra.sig` is the signature database of [n64sym](https://github.com/shygoo/n64sym), MIT, copyright shygoo; its licence is next to it in `LICENSE-n64sym.txt`.

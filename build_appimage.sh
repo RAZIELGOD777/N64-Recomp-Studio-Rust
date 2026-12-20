@@ -64,6 +64,8 @@ if [[ -f "$TOOLS_SRC/m2c/m2c.py" ]]; then
 else
   echo "  WARNING: m2c not found in $TOOLS_SRC, not bundled"
 fi
+mkdir -p "$BT/support"
+cp -r "$ROOT_DIR/assets/ghidra" "$ROOT_DIR/assets/sigs" "$BT/support/"   # Ghidra scripts, libultra signatures
 cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$BT/" 2>/dev/null || true
 
 echo "[3/4] Writing the .desktop entry and AppRun..."

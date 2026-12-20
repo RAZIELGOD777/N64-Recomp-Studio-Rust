@@ -1930,6 +1930,7 @@ fn apply_original_n64_theme(ctx: &egui::Context) {
     visuals.widgets.hovered.bg_fill = Color32::from_rgb(44, 42, 108);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
     visuals.widgets.active.bg_fill = PRIMARY_BTN;
+    ctx.set_theme(egui::Theme::Dark); // not the system's light mode: the design is dark only
     ctx.set_visuals(visuals);
 }
 

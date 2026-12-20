@@ -977,7 +977,7 @@ pub fn step_play_game(ctx: &JobCtx, cfg: &AppConfig, project_dir: &Path) -> Resu
     let file = fs::File::create(&log_file).map_err(|e| e.to_string())?;
     let err_file = file.try_clone().map_err(|e| e.to_string())?;
 
-    Command::new(&exe)
+    crate::plat::cmd(&exe)
         .current_dir(exe.parent().unwrap_or(project_dir))
         .stdout(Stdio::from(file))
         .stderr(Stdio::from(err_file))

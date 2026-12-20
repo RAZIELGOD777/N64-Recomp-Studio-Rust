@@ -76,11 +76,11 @@ impl JobCtx {
             if let Some(pid) = *guard {
                 #[cfg(unix)]
                 {
-                    let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+                    let _ = crate::plat::cmd("kill").args(["-TERM", &pid.to_string()]).status();
                 }
                 #[cfg(windows)]
                 {
-                    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F", "/T"]).status();
+                    let _ = crate::plat::cmd("taskkill").args(["/PID", &pid.to_string(), "/F", "/T"]).status();
                 }
             }
         }
@@ -137,7 +137,7 @@ impl AppConfig {
     }
 
     pub fn sig_file(&self) -> PathBuf {
-        self.server_assets_dir.join("sigs").join("libultra.sig")
+        self.support_file("sigs").join("libultra.sig")
     }
 
     pub fn decomp_hints_root(&self) -> PathBuf {
@@ -145,7 +145,16 @@ impl AppConfig {
     }
 
     pub fn ghidra_scripts_dir(&self) -> PathBuf {
-        self.server_assets_dir.join("ghidra")
+        self.support_file("ghidra")
+    }
+
+    /// The studio folder's copy, else the one shipped inside the download.
+    fn support_file(&self, name: &str) -> PathBuf {
+        let own = self.server_assets_dir.join(name);
+        match bundled_tools_dir() {
+            Some(b) if !own.is_dir() => b.join("support").join(name),
+            _ => own,
+        }
     }
 
     pub fn rt64_headers_dir(&self) -> PathBuf {
@@ -234,7 +243,7 @@ impl ToolStatus {
         let splat_ok = python
             .as_ref()
             .map(|py| {
-                Command::new(py)
+                crate::plat::cmd(py)
                     .args(["-c", "import splat"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null())
@@ -318,7 +327,11 @@ pub fn find_python312(cfg: &AppConfig) -> Option<PathBuf> {
 /// Tools shipped inside the AppImage (usr/lib/n64-recomp-studio/tools), if any.
 pub fn bundled_tools_dir() -> Option<PathBuf> {
     let exe = env::current_exe().ok()?;
-    let dir = exe.parent()?.parent()?.join("lib").join("n64-recomp-studio").join("tools");
+    let dir = if cfg!(windows) {
+        exe.parent()?.join("bundled") // next to the .exe
+    } else {
+        exe.parent()?.parent()?.join("lib").join("n64-recomp-studio").join("tools")
+    };
     if dir.is_dir() { Some(dir) } else { None }
 }
 
@@ -420,11 +433,16 @@ pub fn find_ghidra(cfg: &AppConfig) -> Option<GhidraInfo> {
     let headless_name = if cfg!(windows) { "analyzeHeadless.bat" } else { "analyzeHeadless" };
     let gui_name = if cfg!(windows) { "ghidraRun.bat" } else { "ghidraRun" };
 
+    let mut groups: Vec<Vec<PathBuf>> = Vec::new();
     for root in roots {
         let Ok(rd) = fs::read_dir(&root) else { continue };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
         entries.reverse();
+        groups.push(entries);
+    }
+    groups.push(crate::plat::ghidra_dirs());
+    for entries in groups {
         for dir in entries {
             let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if !name.to_lowercase().contains("ghidra") {
@@ -497,7 +515,7 @@ pub fn run_cmd(
     if ctx.is_cancelled() {
         return Err("Cancelled".into());
     }
-    let mut command = Command::new(cmd);
+    let mut command = crate::plat::cmd(cmd);
     command.args(args);
     if let Some(dir) = cwd {
         command.current_dir(dir);
@@ -565,7 +583,7 @@ pub fn run_cmd_capture(
     cwd: Option<&Path>,
     extra_env: Option<&HashMap<String, String>>,
 ) -> Result<(i32, String, String), String> {
-    let mut command = Command::new(cmd);
+    let mut command = crate::plat::cmd(cmd);
     command.args(args);
     if let Some(dir) = cwd {
         command.current_dir(dir);

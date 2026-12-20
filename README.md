@@ -23,7 +23,14 @@ chmod +x N64RecompStudio-x86_64.AppImage
 The studio looks for a `Projects/` and `Tools/` folder next to the AppImage
 (or set `N64RS_STUDIO_ROOT`).
 
-**Bundled in the AppImage:** N64Recomp, RSPRecomp, the mod tools (RecompModTool, OfflineModRecomp, RecompModMerger) and m2c (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+### Windows
+Download `N64-Recomp-Studio-Rust-Windows.zip`, unzip it and run `N64 Recomp Studio.exe`. Keep the folders next to it.
+You also need [Python 3.12](https://www.python.org) and [git](https://git-scm.com) in the PATH; to build the PC game also
+Visual Studio 2022 Build Tools with "C++ Clang tools", CMake and Ninja.
+Tested with Wine (import, splitting, recompiling to C), not yet on a real Windows PC; building the finished PC game on
+Windows has not been tested. Please report problems under Issues.
+
+**Bundled in both downloads:** N64Recomp, RSPRecomp, the mod tools (RecompModTool, OfflineModRecomp, RecompModMerger) and m2c, plus the Ghidra scripts and libultra signatures (see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
 Copies in your own `Tools/` folder take priority.
 
 **You still need** (not bundled):

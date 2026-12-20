@@ -42,7 +42,7 @@ pub fn open_ghidra_gui(ctx: &JobCtx, tools: &ToolStatus, project_dir: &Path) -> 
     if !gpr.is_file() {
         return Err("No Ghidra project yet: click 'Ghidra Decompile' first to create ghidra/n64.gpr.".into());
     }
-    let mut cmd = Command::new(&gh.gui);
+    let mut cmd = crate::plat::cmd(&gh.gui);
     cmd.arg(&gpr);
     for (k, v) in &gh.env {
         cmd.env(k, v);
@@ -413,7 +413,7 @@ pub fn m2c_decompile_one(
     } else {
         m2c_dir.join("src").join("m2c").join("main.py")
     };
-    let out = Command::new(py)
+    let out = crate::plat::cmd(py)
         .args([
             m2c_script.to_string_lossy().as_ref(),
             "--target",
