@@ -8,6 +8,8 @@ This is the Rust rewrite of [N64-Recomp-Studio](https://github.com/RAZIELGOD777/
 
 ## Features
 - Import a ROM, then run the pipeline step by step or with one click: analyse, recompile (N64Recomp), RSP microcode, build, play
+- Recompiling builds in a temporary folder first, so a failed run keeps the last good output; it keeps your own
+  `recomp.toml` patches, and stubs a function only when N64Recomp names it as the one that failed
 - Decompiler view: disassembly, recompiled C and decompiled C (Ghidra / m2c) side by side
 - Optional translation of the generated C to C++17 or to a Rust crate
 - **Mods tab**: create a mod for a recompiled game, build it into an `.nrm` file, install it into the PC build

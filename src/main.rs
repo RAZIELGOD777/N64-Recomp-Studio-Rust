@@ -5,6 +5,7 @@ mod appimage;
 mod c2cpp;
 mod c2rs;
 mod config;
+mod recompile;
 mod decomp_hints;
 mod ghidra;
 mod m2cprep;

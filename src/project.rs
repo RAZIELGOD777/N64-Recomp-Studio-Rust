@@ -210,6 +210,8 @@ pub fn safe_target_name(project_dir: &Path) -> String {
 
 pub fn find_generated_dir(project_dir: &Path) -> Option<PathBuf> {
     let gen_root = project_dir.join("generated");
+    let studio = gen_root.join("RecompiledFuncs_Studio");
+    if studio.join("funcs.h").is_file() { return Some(studio); }
     if !gen_root.is_dir() {
         return None;
     }
